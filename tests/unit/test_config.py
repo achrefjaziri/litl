@@ -1,0 +1,829 @@
+"""Step 3 contracts; config imports happen at runtime for a collectable red pass."""
+
+import copy
+import dataclasses
+import importlib
+import inspect
+import re
+import subprocess
+import sys
+import textwrap
+from importlib import metadata
+from pathlib import Path
+from types import ModuleType
+from typing import Any, ClassVar, Literal, get_type_hints
+
+import pytest
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from litl.core.errors import (
+    CapabilityMismatchError,
+    PluginNotFoundError,
+    RecipeValidationError,
+)
+from litl.core.interfaces import Capability, ProbeMode
+from litl.core.registry import PluginRegistry, SlotKind, default_registry
+
+
+def _config() -> ModuleType:
+    return importlib.import_module("litl.core.config")
+
+
+class PluginParams(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class SourceParams(PluginParams):
+    model: str
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class LearnerParams(PluginParams):
+    width: int = Field(gt=0)
+
+
+class SignalParams(PluginParams):
+    scale: float = Field(gt=0)
+
+
+class OptimizerParams(PluginParams):
+    lr: float = Field(gt=0)
+    flag: bool = False
+
+
+class TrainerParams(PluginParams):
+    epochs: int = Field(gt=0)
+
+
+class EvaluatorParams(PluginParams):
+    split: Literal["validation", "test"]
+
+
+class FlushObserverParams(PluginParams):
+    flush: bool
+
+
+class PeriodicObserverParams(PluginParams):
+    every: int = Field(gt=0)
+
+
+class SchemaOnlyPlugin:
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        raise AssertionError("Recipe validation must not instantiate plugins")
+
+
+class SourcePlugin(SchemaOnlyPlugin):
+    config_schema = SourceParams
+    capabilities = frozenset({Capability.CONDITIONABLE})
+
+
+class LearnerPlugin(SchemaOnlyPlugin):
+    config_schema = LearnerParams
+    mode = ProbeMode.STATELESS
+
+
+class SignalPlugin(SchemaOnlyPlugin):
+    # Deliberately omit requires_stateful_probe, including on the base class.
+    config_schema = SignalParams
+
+
+class OptimizerPlugin(SchemaOnlyPlugin):
+    config_schema = OptimizerParams
+    required_capabilities = frozenset({Capability.CONDITIONABLE})
+
+
+class TrainerPlugin(SchemaOnlyPlugin):
+    config_schema = TrainerParams
+
+
+class EvaluatorPlugin(SchemaOnlyPlugin):
+    config_schema = EvaluatorParams
+
+
+class FlushObserverPlugin(SchemaOnlyPlugin):
+    config_schema = FlushObserverParams
+
+
+class PeriodicObserverPlugin(SchemaOnlyPlugin):
+    config_schema = PeriodicObserverParams
+
+
+@pytest.fixture
+def registry(monkeypatch: pytest.MonkeyPatch) -> PluginRegistry:
+    def entry_points(*, group: str) -> metadata.EntryPoints:
+        return metadata.EntryPoints(())
+
+    monkeypatch.setattr(metadata, "entry_points", entry_points)
+    result = PluginRegistry()
+    for kind, name, cls in (
+        (SlotKind.SOURCE, "source", SourcePlugin),
+        (SlotKind.LEARNER, "learner", LearnerPlugin),
+        (SlotKind.SIGNAL, "signal", SignalPlugin),
+        (SlotKind.OPTIMIZER, "optimizer", OptimizerPlugin),
+        (SlotKind.TRAINER, "trainer", TrainerPlugin),
+        (SlotKind.EVALUATOR, "evaluator", EvaluatorPlugin),
+        (SlotKind.OBSERVER, "flush", FlushObserverPlugin),
+        (SlotKind.OBSERVER, "periodic", PeriodicObserverPlugin),
+    ):
+        result.register(kind, name, cls)
+    return result
+
+
+@pytest.fixture
+def recipe_data() -> dict[str, Any]:
+    return {
+        "name": "test-recipe",
+        "version": "1",
+        "loop": {"batch_size": 4},
+        "budget": {"max_steps": 5},
+        "source": {
+            "type": "source",
+            "params": {"model": "toy", "options": {"z": 2, "a": {"d": 4, "b": 3}}},
+        },
+        "learner": {"type": "learner", "params": {"width": 8}},
+        "signal": {"type": "signal", "params": {"scale": 1.0}},
+        "optimizer": {"type": "optimizer", "params": {"lr": 0.1}},
+        "trainer": {"type": "trainer", "params": {"epochs": 2}},
+        "evaluator": {"type": "evaluator", "params": {"split": "validation"}},
+        "observers": [
+            {"type": "flush", "params": {"flush": True}},
+            {"type": "periodic", "params": {"every": 3}},
+        ],
+    }
+
+
+SLOT_PATHS: tuple[tuple[str | int, ...], ...] = (
+    ("source",),
+    ("learner",),
+    ("signal",),
+    ("optimizer",),
+    ("trainer",),
+    ("evaluator",),
+    ("observers", 0),
+    ("observers", 1),
+)
+
+
+def _replace(data: dict[str, Any], path: tuple[str | int, ...], value: Any) -> None:
+    target: Any = data
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+
+
+def _write_yaml(tmp_path: Path, data: Any) -> Path:
+    path = tmp_path / "recipe.yaml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    "model_name", ["RecipeConfig", "LoopConfig", "BudgetConfig", "SlotConfig"]
+)
+def test_models_forbid_extra_fields_and_are_frozen(
+    model_name: str, recipe_data: dict[str, Any]
+) -> None:
+    config = _config()
+    model = getattr(config, model_name)
+    data = {
+        "RecipeConfig": recipe_data,
+        "LoopConfig": {"batch_size": 4},
+        "BudgetConfig": {"max_steps": 5},
+        "SlotConfig": {"type": "source"},
+    }[model_name]
+    assert issubclass(model, BaseModel)
+    assert model.model_config["extra"] == "forbid"
+    assert model.model_config["frozen"] is True
+    with pytest.raises(ValidationError) as caught:
+        model.model_validate({**data, "unexpected": True})
+    assert any(
+        error["loc"] == ("unexpected",) and error["type"] == "extra_forbidden"
+        for error in caught.value.errors()
+    )
+    instance = model.model_validate(data)
+    for name in model.model_fields:
+        with pytest.raises(ValidationError) as frozen:
+            setattr(instance, name, getattr(instance, name))
+        assert frozen.value.errors()[0]["type"] == "frozen_instance"
+
+
+def test_model_defaults_and_independent_mutable_defaults(
+    recipe_data: dict[str, Any],
+) -> None:
+    config = _config()
+    loop = config.LoopConfig(batch_size=4)
+    assert loop.model_dump() == {
+        "batch_size": 4,
+        "probe_steps": 1,
+        "checkpoint_every": 50,
+        "sample_log_every": None,
+        "seed": 42,
+    }
+    assert config.BudgetConfig(max_steps=5).model_dump() == {
+        "max_steps": 5,
+        "max_total_flops": None,
+        "max_wall_clock_seconds": None,
+    }
+    first_slot = config.SlotConfig(type="source")
+    second_slot = config.SlotConfig(type="source")
+    assert first_slot.params == second_slot.params == {}
+    first_slot.params["new"] = True
+    assert second_slot.params == {}
+
+    for key in ("version", "trainer", "evaluator", "observers"):
+        recipe_data.pop(key)
+    first = config.RecipeConfig.model_validate(recipe_data)
+    second = config.RecipeConfig.model_validate(recipe_data)
+    assert first.version == "1"
+    assert first.trainer is first.evaluator is None
+    assert first.observers == second.observers == []
+    first.observers.append(config.SlotConfig(type="flush"))
+    assert second.observers == []
+
+
+@pytest.mark.parametrize(
+    "field", ["name", "loop", "budget", "source", "learner", "signal", "optimizer"]
+)
+def test_recipe_requires_each_mandatory_field(
+    recipe_data: dict[str, Any], field: str
+) -> None:
+    config = _config()
+    recipe_data.pop(field)
+    with pytest.raises(ValidationError) as caught:
+        config.RecipeConfig.model_validate(recipe_data)
+    assert any(
+        error["loc"] == (field,) and error["type"] == "missing"
+        for error in caught.value.errors()
+    )
+
+
+@pytest.mark.parametrize(
+    "field", ["batch_size", "probe_steps", "checkpoint_every", "sample_log_every"]
+)
+@pytest.mark.parametrize("value", [0, -1])
+def test_loop_rejects_nonpositive_intervals(field: str, value: int) -> None:
+    config = _config()
+    with pytest.raises(ValidationError):
+        config.LoopConfig.model_validate({"batch_size": 4, field: value})
+
+
+def test_loop_accepts_positive_intervals_and_optional_sample_logging() -> None:
+    config = _config()
+    for sample_log_every in (None, 1):
+        loop = config.LoopConfig(
+            batch_size=1,
+            probe_steps=1,
+            checkpoint_every=1,
+            sample_log_every=sample_log_every,
+            seed=0,
+        )
+        assert loop.sample_log_every == sample_log_every
+        assert loop.seed == 0
+    with pytest.raises(ValidationError):
+        config.LoopConfig.model_validate({})
+    with pytest.raises(ValidationError):
+        config.SlotConfig.model_validate({})
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [{}, {"max_steps": None, "max_total_flops": None, "max_wall_clock_seconds": None}],
+)
+def test_budget_requires_at_least_one_bound(bounds: dict[str, None]) -> None:
+    config = _config()
+    with pytest.raises(ValidationError):
+        config.BudgetConfig.model_validate(bounds)
+
+
+@pytest.mark.parametrize(
+    "field", ["max_steps", "max_total_flops", "max_wall_clock_seconds"]
+)
+@pytest.mark.parametrize("value", [0, -1])
+def test_budget_rejects_each_nonpositive_bound_even_with_other_valid_bounds(
+    field: str, value: int
+) -> None:
+    config = _config()
+    bounds = {"max_steps": 1, "max_total_flops": 0.5, "max_wall_clock_seconds": 0.25}
+    bounds[field] = value
+    with pytest.raises(ValidationError) as caught:
+        config.BudgetConfig.model_validate(bounds)
+    assert any(error["loc"] == (field,) for error in caught.value.errors())
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        {"max_steps": 1},
+        {"max_total_flops": 0.5},
+        {"max_wall_clock_seconds": 0.25},
+        {"max_steps": 1, "max_total_flops": 0.5},
+        {"max_steps": 1, "max_wall_clock_seconds": 0.25},
+        {"max_total_flops": 0.5, "max_wall_clock_seconds": 0.25},
+        {"max_steps": 1, "max_total_flops": 0.5, "max_wall_clock_seconds": 0.25},
+    ],
+)
+def test_budget_accepts_every_nonempty_combination(
+    bounds: dict[str, int | float],
+) -> None:
+    config = _config()
+    budget = config.BudgetConfig.model_validate(bounds)
+    for name in ("max_steps", "max_total_flops", "max_wall_clock_seconds"):
+        assert getattr(budget, name) == bounds.get(name)
+
+
+def test_validate_recipe_validates_every_slot_without_instantiation(
+    registry: PluginRegistry, recipe_data: dict[str, Any]
+) -> None:
+    config = _config()
+    recipe = config.RecipeConfig.model_validate(recipe_data)
+    before = recipe.model_dump()
+    result = config.validate_recipe(recipe, registry=registry)
+    assert isinstance(result, config.ValidatedRecipe)
+    assert result.recipe == recipe
+    assert result.source_params == SourceParams.model_validate(
+        recipe_data["source"]["params"]
+    )
+    assert result.learner_params == LearnerParams(width=8)
+    assert result.signal_params == SignalParams(scale=1.0)
+    assert result.optimizer_params == OptimizerParams(lr=0.1, flag=False)
+    assert result.trainer_params == TrainerParams(epochs=2)
+    assert result.evaluator_params == EvaluatorParams(split="validation")
+    assert result.observer_params == (
+        FlushObserverParams(flush=True),
+        PeriodicObserverParams(every=3),
+    )
+    assert recipe.model_dump() == before
+
+
+@pytest.mark.parametrize("trainer", [False, True])
+@pytest.mark.parametrize("evaluator", [False, True])
+@pytest.mark.parametrize("observer_count", [0, 1, 2])
+def test_optional_slots_and_observer_counts(
+    registry: PluginRegistry,
+    recipe_data: dict[str, Any],
+    trainer: bool,
+    evaluator: bool,
+    observer_count: int,
+) -> None:
+    config = _config()
+    if not trainer:
+        recipe_data.pop("trainer")
+    if not evaluator:
+        recipe_data.pop("evaluator")
+    recipe_data["observers"] = recipe_data["observers"][:observer_count]
+    result = config.validate_recipe(
+        config.RecipeConfig.model_validate(recipe_data), registry=registry
+    )
+    assert result.trainer_params == (TrainerParams(epochs=2) if trainer else None)
+    assert result.evaluator_params == (
+        EvaluatorParams(split="validation") if evaluator else None
+    )
+    assert (
+        result.observer_params
+        == (
+            FlushObserverParams(flush=True),
+            PeriodicObserverParams(every=3),
+        )[:observer_count]
+    )
+
+
+def test_observers_preserve_order_and_repeated_plugin_parameters(
+    registry: PluginRegistry, recipe_data: dict[str, Any]
+) -> None:
+    config = _config()
+    recipe_data["observers"] = [
+        {"type": "periodic", "params": {"every": 3}},
+        {"type": "flush", "params": {"flush": False}},
+        {"type": "periodic", "params": {"every": 7}},
+    ]
+    result = config.validate_recipe(
+        config.RecipeConfig.model_validate(recipe_data), registry=registry
+    )
+    assert result.observer_params == (
+        PeriodicObserverParams(every=3),
+        FlushObserverParams(flush=False),
+        PeriodicObserverParams(every=7),
+    )
+
+
+def test_validated_recipe_is_a_typed_frozen_dataclass_with_optional_defaults(
+    registry: PluginRegistry, recipe_data: dict[str, Any]
+) -> None:
+    config = _config()
+    validated_type = config.ValidatedRecipe
+    assert dataclasses.is_dataclass(validated_type)
+    assert get_type_hints(config.ValidatedRecipe) == {
+        "recipe": config.RecipeConfig,
+        "source_params": BaseModel,
+        "learner_params": BaseModel,
+        "signal_params": BaseModel,
+        "optimizer_params": BaseModel,
+        "trainer_params": BaseModel | None,
+        "evaluator_params": BaseModel | None,
+        "observer_params": tuple[BaseModel, ...],
+    }
+    full = config.validate_recipe(
+        config.RecipeConfig.model_validate(recipe_data), registry=registry
+    )
+    for field in dataclasses.fields(full):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(full, field.name, getattr(full, field.name))
+    minimal = config.ValidatedRecipe(
+        recipe=full.recipe,
+        source_params=full.source_params,
+        learner_params=full.learner_params,
+        signal_params=full.signal_params,
+        optimizer_params=full.optimizer_params,
+    )
+    assert minimal.trainer_params is minimal.evaluator_params is None
+    assert minimal.observer_params == ()
+
+
+@pytest.mark.parametrize("slot_path", SLOT_PATHS)
+def test_unknown_plugin_in_every_slot_raises_plugin_not_found(
+    registry: PluginRegistry,
+    recipe_data: dict[str, Any],
+    slot_path: tuple[str | int, ...],
+) -> None:
+    config = _config()
+    _replace(recipe_data, (*slot_path, "type"), "unknown-plugin")
+    recipe = config.RecipeConfig.model_validate(recipe_data)
+    with pytest.raises(PluginNotFoundError, match="unknown-plugin"):
+        config.validate_recipe(recipe, registry=registry)
+
+
+@pytest.mark.parametrize("slot_path", SLOT_PATHS)
+@pytest.mark.parametrize("invalidity", ["missing", "extra", "type"])
+def test_invalid_params_in_every_slot_wrap_pydantic_errors(
+    registry: PluginRegistry,
+    recipe_data: dict[str, Any],
+    slot_path: tuple[str | int, ...],
+    invalidity: str,
+) -> None:
+    config = _config()
+    slot: Any = recipe_data
+    for key in slot_path:
+        slot = slot[key]
+    if invalidity == "missing":
+        slot["params"] = {}
+    elif invalidity == "extra":
+        slot["params"]["unexpected"] = True
+    else:
+        slot["params"] = {key: [] for key in slot["params"]}
+    recipe = config.RecipeConfig.model_validate(recipe_data)
+    with pytest.raises(RecipeValidationError) as caught:
+        config.validate_recipe(recipe, registry=registry)
+    assert isinstance(
+        caught.value.__cause__ or caught.value.__context__, ValidationError
+    )
+
+
+@pytest.mark.parametrize(
+    ("available", "required", "compatible"),
+    [
+        (frozenset(), frozenset(), True),
+        (frozenset({Capability.TRAINABLE}), frozenset(), True),
+        (
+            frozenset({Capability.CONDITIONABLE}),
+            frozenset({Capability.CONDITIONABLE}),
+            True,
+        ),
+        (
+            frozenset({Capability.TRAINABLE, Capability.CONDITIONABLE}),
+            frozenset({Capability.CONDITIONABLE}),
+            True,
+        ),
+        (frozenset(Capability), frozenset(Capability), True),
+        (frozenset(), frozenset({Capability.FILTERABLE}), False),
+        (
+            frozenset({Capability.TRAINABLE}),
+            frozenset({Capability.CONDITIONABLE}),
+            False,
+        ),
+        (
+            frozenset({Capability.CONDITIONABLE}),
+            frozenset({Capability.TRAINABLE}),
+            False,
+        ),
+        (
+            frozenset({Capability.TRAINABLE}),
+            frozenset({Capability.TRAINABLE, Capability.CONDITIONABLE}),
+            False,
+        ),
+    ],
+)
+def test_capability_compatibility_is_subset_not_rank_or_overlap(
+    registry: PluginRegistry,
+    recipe_data: dict[str, Any],
+    available: frozenset[Capability],
+    required: frozenset[Capability],
+    compatible: bool,
+) -> None:
+    config = _config()
+
+    class Source(SourcePlugin):
+        capabilities = available
+
+    class Optimizer(OptimizerPlugin):
+        required_capabilities = required
+
+    registry.register(SlotKind.SOURCE, "source", Source, override=True)
+    registry.register(SlotKind.OPTIMIZER, "optimizer", Optimizer, override=True)
+    recipe = config.RecipeConfig.model_validate(recipe_data)
+    if compatible:
+        assert isinstance(
+            config.validate_recipe(recipe, registry), config.ValidatedRecipe
+        )
+    else:
+        with pytest.raises(CapabilityMismatchError):
+            config.validate_recipe(recipe, registry)
+
+
+@pytest.mark.parametrize("requires_stateful", [None, False, True])
+@pytest.mark.parametrize("mode", [ProbeMode.STATELESS, ProbeMode.STATEFUL])
+def test_stateful_probe_requirement_defaults_to_false_when_absent(
+    registry: PluginRegistry,
+    recipe_data: dict[str, Any],
+    requires_stateful: bool | None,
+    mode: ProbeMode,
+) -> None:
+    config = _config()
+
+    class Learner(LearnerPlugin):
+        pass
+
+    Learner.mode = mode
+    signal: type[SignalPlugin] = SignalPlugin
+    if requires_stateful is None:
+        assert not hasattr(signal, "requires_stateful_probe")
+    else:
+
+        class ExplicitSignal(SignalPlugin):
+            requires_stateful_probe: ClassVar[bool]
+
+        ExplicitSignal.requires_stateful_probe = requires_stateful
+        signal = ExplicitSignal
+    registry.register(SlotKind.LEARNER, "learner", Learner, override=True)
+    registry.register(SlotKind.SIGNAL, "signal", signal, override=True)
+    recipe = config.RecipeConfig.model_validate(recipe_data)
+    if requires_stateful and mode != ProbeMode.STATEFUL:
+        with pytest.raises(RecipeValidationError):
+            config.validate_recipe(recipe, registry=registry)
+    else:
+        assert isinstance(
+            config.validate_recipe(recipe, registry), config.ValidatedRecipe
+        )
+
+
+def test_canonical_hash_is_deterministic_for_yaml_and_nested_dict_key_order(
+    tmp_path: Path, registry: PluginRegistry, recipe_data: dict[str, Any]
+) -> None:
+    config = _config()
+    unsorted_path = _write_yaml(tmp_path, recipe_data)
+    sorted_path = tmp_path / "sorted.yaml"
+    sorted_path.write_text(
+        yaml.safe_dump(recipe_data, sort_keys=True), encoding="utf-8"
+    )
+    assert unsorted_path.read_text() != sorted_path.read_text()
+    first = config.load_recipe(unsorted_path, registry=registry).recipe
+    second = config.load_recipe(sorted_path, registry=registry).recipe
+    digest = first.canonical_hash()
+    assert re.fullmatch(r"[0-9a-f]{64}", digest)
+    assert digest == first.canonical_hash() == second.canonical_hash()
+    assert (
+        digest
+        == config.RecipeConfig.model_validate(first.model_dump()).canonical_hash()
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("name",), "renamed"),
+        (("version",), "2"),
+        (("loop", "batch_size"), 8),
+        (("loop", "probe_steps"), 2),
+        (("loop", "checkpoint_every"), 5),
+        (("loop", "sample_log_every"), 1),
+        (("loop", "seed"), 7),
+        (("budget", "max_steps"), 10),
+        (("budget", "max_total_flops"), 100.0),
+        (("budget", "max_wall_clock_seconds"), 10.0),
+        (("trainer",), None),
+        (("evaluator",), None),
+        (("observers",), []),
+        (("source", "params", "options", "a", "b"), 99),
+    ]
+    + [(path + ("type",), "other-plugin") for path in SLOT_PATHS]
+    + [(path + ("params",), {"changed": True}) for path in SLOT_PATHS],
+)
+def test_canonical_hash_changes_with_every_recipe_field(
+    recipe_data: dict[str, Any], path: tuple[str | int, ...], value: Any
+) -> None:
+    config = _config()
+    original = config.RecipeConfig.model_validate(recipe_data)
+    changed = copy.deepcopy(recipe_data)
+    _replace(changed, path, value)
+    assert (
+        original.canonical_hash()
+        != config.RecipeConfig.model_validate(changed).canonical_hash()
+    )
+
+
+def test_canonical_hash_preserves_observer_list_order(
+    recipe_data: dict[str, Any],
+) -> None:
+    config = _config()
+    first = config.RecipeConfig.model_validate(recipe_data)
+    recipe_data["observers"].reverse()
+    second = config.RecipeConfig.model_validate(recipe_data)
+    assert first.canonical_hash() != second.canonical_hash()
+
+
+def test_load_recipe_returns_validated_params_and_applies_typed_dot_overrides(
+    tmp_path: Path, registry: PluginRegistry, recipe_data: dict[str, Any]
+) -> None:
+    config = _config()
+    path = _write_yaml(tmp_path, recipe_data)
+    original_text = path.read_text(encoding="utf-8")
+    result = config.load_recipe(
+        path,
+        overrides=(
+            "loop.seed=7",
+            "budget.max_steps=10",
+            "optimizer.params.lr=0.01",
+            "optimizer.params.flag=true",
+            "observers.0.params.flush=false",
+        ),
+        registry=registry,
+    )
+    assert isinstance(result, config.ValidatedRecipe)
+    assert result.recipe.loop.seed == 7
+    assert result.recipe.budget.max_steps == 10
+    params = result.recipe.optimizer.params
+    assert params["lr"] == 0.01 and type(params["lr"]) is float
+    assert params["flag"] is True
+    assert result.recipe.observers[0].params["flush"] is False
+    assert result.optimizer_params == OptimizerParams(lr=0.01, flag=True)
+    assert result.observer_params == (
+        FlushObserverParams(flush=False),
+        PeriodicObserverParams(every=3),
+    )
+    assert result.source_params == SourceParams.model_validate(
+        recipe_data["source"]["params"]
+    )
+    assert result.learner_params == LearnerParams(width=8)
+    assert result.signal_params == SignalParams(scale=1.0)
+    assert result.trainer_params == TrainerParams(epochs=2)
+    assert result.evaluator_params == EvaluatorParams(split="validation")
+    assert path.read_text(encoding="utf-8") == original_text
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        "loop.seed=7",
+        "budget.max_steps=10",
+        "optimizer.params.lr=0.01",
+        "optimizer.params.flag=true",
+        "observers.0.params.flush=false",
+    ],
+)
+def test_each_dot_override_changes_canonical_hash(
+    tmp_path: Path, registry: PluginRegistry, recipe_data: dict[str, Any], override: str
+) -> None:
+    config = _config()
+    path = _write_yaml(tmp_path, recipe_data)
+    original = config.load_recipe(path, registry=registry)
+    changed = config.load_recipe(path, overrides=[override], registry=registry)
+    assert original.recipe.canonical_hash() != changed.recipe.canonical_hash()
+
+
+def test_functions_default_to_shared_registry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    registry: PluginRegistry,
+    recipe_data: dict[str, Any],
+) -> None:
+    config = _config()
+    monkeypatch.setattr(default_registry, "get", registry.get)
+    assert (
+        inspect.signature(config.validate_recipe).parameters["registry"].default
+        is default_registry
+    )
+    assert (
+        inspect.signature(config.load_recipe).parameters["registry"].default
+        is default_registry
+    )
+    recipe = config.RecipeConfig.model_validate(recipe_data)
+    direct = config.validate_recipe(recipe)
+    loaded = config.load_recipe(_write_yaml(tmp_path, recipe_data))
+    assert isinstance(direct, config.ValidatedRecipe)
+    assert isinstance(loaded, config.ValidatedRecipe)
+    assert direct == loaded
+
+
+@pytest.mark.parametrize(
+    "root", ["", "null\n", "[]\n", "- a\n- b\n", "text\n", "42\n", "true\n"]
+)
+def test_load_recipe_rejects_nonmapping_yaml_roots(
+    tmp_path: Path, registry: PluginRegistry, root: str
+) -> None:
+    config = _config()
+    path = tmp_path / "recipe.yaml"
+    path.write_text(root, encoding="utf-8")
+    with pytest.raises(RecipeValidationError):
+        config.load_recipe(path, registry=registry)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        "loop.seed",
+        "=7",
+        "   =7",
+        "observers.2.params.flush=false",
+        "observers.99.params.flush=false",
+        "loop.seed=not-an-integer",
+        "loop.batch_size=0",
+        "loop.unknown=7",
+        "budget.max_steps=0",
+        "budget.max_steps=[]",
+        "budget.unknown=10",
+        "optimizer.params.lr=not-a-number",
+        "optimizer.params.flag=not-a-boolean",
+        "optimizer.params.unknown=true",
+        "optimizer.unknown=true",
+        "observers.0.params.flush=not-a-boolean",
+        "observers.1.params.every=0",
+        "unknown=value",
+    ],
+)
+def test_load_recipe_wraps_malformed_or_invalid_overrides(
+    tmp_path: Path, registry: PluginRegistry, recipe_data: dict[str, Any], override: str
+) -> None:
+    config = _config()
+    path = _write_yaml(tmp_path, recipe_data)
+    with pytest.raises(RecipeValidationError):
+        config.load_recipe(path, overrides=[override], registry=registry)
+
+
+def test_load_recipe_enforces_slot_validation(
+    tmp_path: Path, registry: PluginRegistry, recipe_data: dict[str, Any]
+) -> None:
+    config = _config()
+    recipe_data["observers"][1]["params"]["every"] = 0
+    with pytest.raises(RecipeValidationError) as caught:
+        config.load_recipe(_write_yaml(tmp_path, recipe_data), registry=registry)
+    assert isinstance(
+        caught.value.__cause__ or caught.value.__context__, ValidationError
+    )
+
+
+@pytest.mark.parametrize("mismatch", ["capabilities", "statefulness"])
+def test_load_recipe_enforces_slot_compatibility(
+    tmp_path: Path,
+    registry: PluginRegistry,
+    recipe_data: dict[str, Any],
+    mismatch: str,
+) -> None:
+    config = _config()
+    expected_error: type[RecipeValidationError]
+    if mismatch == "capabilities":
+
+        class TrainableOnlySource(SourcePlugin):
+            capabilities = frozenset({Capability.TRAINABLE})
+
+        registry.register(SlotKind.SOURCE, "source", TrainableOnlySource, override=True)
+        expected_error = CapabilityMismatchError
+    else:
+
+        class StatefulSignal(SignalPlugin):
+            requires_stateful_probe = True
+
+        registry.register(SlotKind.SIGNAL, "signal", StatefulSignal, override=True)
+        expected_error = RecipeValidationError
+    with pytest.raises(expected_error):
+        config.load_recipe(_write_yaml(tmp_path, recipe_data), registry=registry)
+
+
+def test_import_does_not_load_torch_in_a_fresh_subprocess() -> None:
+    _config()
+    code = textwrap.dedent(
+        """
+        import sys
+
+        assert not any(
+            name == "torch" or name.startswith("torch.") for name in sys.modules
+        )
+        import litl.core.config
+        assert not any(
+            name == "torch" or name.startswith("torch.") for name in sys.modules
+        )
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

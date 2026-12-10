@@ -8,8 +8,11 @@ Only verified work is complete. Step 0 was verified with `uv sync --all-groups &
   - `make check` passed: Ruff lint/format, strict mypy, and 90 tests; all 89 unchanged Pass A tests also passed separately.
   - Amendment verified: StrEnum, ClassVar plugin metadata, generation/update accounting, probe controls and accounting, source checkpoints, paired-length validation, and step telemetry; `make check` passed (Ruff lint/format, strict mypy, 134 tests).
   - Polish verified: modality-agnostic `Example.payload` with text/chat/time-series coverage, preserved generated-token accounting, recipe-error inheritance, and pinned plugin lifecycle methods; `make check` passed (Ruff lint/format, strict mypy, 141 tests).
-- [ ] Step 2 — Entry-point plugin registry.
-- [ ] Step 3 — Declarative config and load-time validation.
+- [x] Step 2 — Entry-point plugin registry (verified).
+  - `make check` passed (Ruff lint/format, strict mypy, 169 tests); `uv run pytest tests/unit/test_registry.py -v` passed all 28 cases, covering lazy discovery, isolation, collisions/overrides, sorted misses, invalid names, uncaught load failures, and import without torch.
+- [x] Step 3 — Declarative config and load-time validation (verified).
+  - Design clarified before implementation: return a frozen `ValidatedRecipe` with ordered `observer_params: tuple[BaseModel, ...]` so multiple observers retain their separately validated parameters.
+  - `make check` passed (Ruff lint/format, strict mypy, 335 tests); `uv run pytest tests/unit/test_config.py -v` passed all 166 unchanged Pass A cases. Verified frozen models, canonical hashing, typed overrides, ordered observer parameters, and class-only schema/capability/statefulness validation with chained errors.
 - [ ] Step 4 — Exported plugin contract suite.
 - [ ] Step 5 — ExampleStore and content-addressed cache.
 - [ ] Step 6 — Compute budget, JsonlObserver, loop driver, and atomic checkpoints.
