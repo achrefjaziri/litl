@@ -13,7 +13,9 @@ Only verified work is complete. Step 0 was verified with `uv sync --all-groups &
 - [x] Step 3 — Declarative config and load-time validation (verified).
   - Design clarified before implementation: return a frozen `ValidatedRecipe` with ordered `observer_params: tuple[BaseModel, ...]` so multiple observers retain their separately validated parameters.
   - `make check` passed (Ruff lint/format, strict mypy, 335 tests); `uv run pytest tests/unit/test_config.py -v` passed all 166 unchanged Pass A cases. Verified frozen models, canonical hashing, typed overrides, ordered observer parameters, and class-only schema/capability/statefulness validation with chained errors.
-- [ ] Step 4 — Exported plugin contract suite.
+- [x] Step 4 — Exported plugin contract suite (verified).
+  - Six framework-independent pytest mixins use the locked Step 1 interfaces; Python/NumPy mocks cover both learner modes, with every test subclass under 15 lines. Negative checks cover determinism, state/checkpoint restoration, hook gradient/weight/RNG isolation and exceptional cleanup, signal purity, observer non-interference, and invalid FLOPs/state. Fresh-subprocess and AST checks verify zero torch imports.
+  - `make check` passed (Ruff lint/format, strict mypy, 405 tests); `uv run pytest tests/contracts/ -v` passed all 70 contract tests.
 - [ ] Step 5 — ExampleStore and content-addressed cache.
 - [ ] Step 6 — Compute budget, JsonlObserver, loop driver, and atomic checkpoints.
 - [ ] Step 7 — LocalExecutor, reproducibility manifest, and CLI smoke.
