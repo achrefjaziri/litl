@@ -16,7 +16,10 @@ Only verified work is complete. Step 0 was verified with `uv sync --all-groups &
 - [x] Step 4 — Exported plugin contract suite (verified).
   - Six framework-independent pytest mixins use the locked Step 1 interfaces; Python/NumPy mocks cover both learner modes, with every test subclass under 15 lines. Negative checks cover determinism, state/checkpoint restoration, hook gradient/weight/RNG isolation and exceptional cleanup, signal purity, observer non-interference, and invalid FLOPs/state. Fresh-subprocess and AST checks verify zero torch imports.
   - `make check` passed (Ruff lint/format, strict mypy, 405 tests); `uv run pytest tests/contracts/ -v` passed all 70 contract tests.
-- [ ] Step 5 — ExampleStore and content-addressed cache.
+- [x] Step 5 — ExampleStore and content-addressed cache (verified).
+  - Atomic Parquet shards and checkpoint-restorable indexes share a strict plain/NumPy JSON codec with persistent LRU caching; verified exact array bits, ID-only generations, hook/prefix invalidation, deterministic bypass, and no pickle or torch imports. Added `pyarrow-stubs` after strict mypy required it.
+  - `make check` passed (Ruff lint/format, strict mypy, 464 tests); `uv run pytest tests/unit/test_store_cache.py -v` passed all 50 unchanged Pass A cases. Additional temporary-directory checks verified replacement caps and failed-write cleanup.
+  - NumPy scalar codec amendment verified: dtype/raw-byte encoding preserves scalar types and bits through store/cache round-trips, including signed zero and NaN payloads; malformed byte lengths and object-containing dtypes fail loudly. `make check` passed (473 tests), and the store/cache suite passed all 59 cases; the original 50 acceptance tests are unchanged.
 - [ ] Step 6 — Compute budget, JsonlObserver, loop driver, and atomic checkpoints.
 - [ ] Step 7 — LocalExecutor, reproducibility manifest, and CLI smoke.
 - [ ] Step 8 — HFSource and unbiased log-probability recomputation.
