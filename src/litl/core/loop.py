@@ -54,9 +54,22 @@ from litl.core.store import (
     loads_plain,
 )
 
+__all__ = [
+    "LoopDriver",
+    "RunSummary",
+]
+
 
 @dataclass(frozen=True)
 class RunSummary:
+    """Frozen cumulative run accounting and the last committed checkpoint path.
+
+    completed_steps counts finished steps; learner_steps counts learner updates.
+    Wall time is seconds excluding resume downtime. FLOPs None means unknown and
+    0.0 means known zero. last_checkpoint=None means none was committed/restored;
+    it may lag completed_steps. stop_reason names a budget bound or "error".
+    """
+
     completed_steps: int
     stop_reason: str
     total_flops: float | None
@@ -122,7 +135,39 @@ def _snapshot_ref(state: dict[str, Any], checkpoint: Path) -> CheckpointRef:
 
 
 class LoopDriver:
-    """The only component that resolves store IDs or invokes source operations."""
+    """Sole owner of store ID resolution, source generation, and source updates.
+
+    The exact per-step sequence (step is zero-based) is:
+        1. Build LoopContext with seed=recipe.loop.seed + step.
+        2. Call optimizer.ask(ctx).
+        3. Resolve eval_example_ids and merge with fixed eval_batches["buffer"].
+        4. Resolve generation cache, or source.generate then store.put_batch.
+        5. Request signal artifacts and probe the learner (or reuse stateless cache).
+        6. Call signal.compute(artifacts, ctx).
+        7. Call optimizer.tell(spec, generated_ids, signal).
+        8. Resolve a directive into WeightUpdate and update a TrainableSource;
+           None skips training and records known 0.0 source-training FLOPs.
+        9. Record compute, tokens, learner steps, and elapsed seconds in budget.
+        10. Emit StepEvent copies and periodic samples to built-in observers.
+        11. Atomically checkpoint at the configured completed-step interval.
+
+    Generation cache hits require all IDs in the current store view. Deterministic
+    STATELESS probes may reuse artifacts; STATEFUL probes always run and chain
+    trajectory_key. Successful source updates independently chain
+    source_trajectory_key, even with stateless learners. Both keys participate in
+    generation configuration, preventing stale reuse across shared-cache runs.
+
+    Checkpoints stage in sibling step_XXXXXX.tmp directories and commit by
+    os.replace, with finally cleanup. state.json captures completed steps, both
+    trajectory keys, budget/store view, plain source/optimizer control state,
+    Python/NumPy/optional Torch CPU RNG, and relative learner/source snapshots.
+    Framework weights stay on disk; source snapshots exist only for trainable
+    sources. Snapshot I/O is bracketed by RNG capture/restoration.
+
+    Resume restores views, control state, snapshots, and keys, rewinds JsonlObserver
+    telemetry, calls on_run_start, then restores RNG last before further stepping.
+    Store shards remain outside checkpoints and must remain available.
+    """
 
     def __init__(
         self,
@@ -139,6 +184,11 @@ class LoopDriver:
         eval_batches: dict[str, tuple[Example, ...]] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """Bind driver-owned components, evaluation batches, and a seconds clock.
+
+        Observers are read-only consumers; fixed eval batches are copied as a mapping
+        and extended by any optimizer-requested buffer. No stepping or I/O occurs here.
+        """
         self.recipe = recipe
         self.source, self.learner = source, learner
         self.signal, self.optimizer = signal, optimizer
@@ -168,6 +218,28 @@ class LoopDriver:
     def run(
         self, *, resume_from: Path | None = None, manifest: dict[str, Any] | None = None
     ) -> RunSummary:
+        """Execute until a budget is exhausted, optionally resuming a checkpoint.
+
+        Observer startup precedes stepping; every observer's on_run_end runs in finally
+        with a success/error summary. Resume RNG restoration happens after all startup
+        I/O. Plugin, observer, and unexpected errors propagate without fallback.
+
+        Args:
+            resume_from: Committed checkpoint directory, or None for current state.
+            manifest: Read-only startup metadata; observers receive independent copies.
+
+        Returns:
+            Cumulative summary with the reached bound and last checkpoint, if any.
+
+        Raises:
+            CapabilityMismatchError: A directive or checkpoint needs a trainable source.
+            RecipeValidationError: Unknown FLOPs meet a cap, or required Torch is
+                absent.
+            ValueError: Checkpoint state, snapshot paths, or accounting are invalid.
+            KeyError: A requested store ID or required state field is missing.
+            FileNotFoundError: Checkpoint files or referenced store shards are absent.
+            FileExistsError: A scheduled checkpoint destination already exists.
+        """
         summary: RunSummary | None = None
         try:
             self.run_dir.mkdir(parents=True, exist_ok=True)

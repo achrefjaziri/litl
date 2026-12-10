@@ -28,18 +28,93 @@ A declarative YAML **Recipe** composes six primary slots (`Source`, `Learner`, `
 * **Unified trainer input:** `Trainer.train(target: DatasetRef | RLEnvironment, output_dir: Path)` supports both dataset-based pretraining/SFT and environment-based RL fine-tuning.
 * **Verified upstream defaults:** Before the implementation prompt for each of Steps 10 and 14, extract and paste exact defaults from a pinned `eysu35/EpiGen` checkout’s configs, including commit, config paths, keys, values, and resolved overrides. Never code hyperparameters from memory; explicitly resolve missing upstream settings before implementation.
 * **Budget normalization:** `ComputeBudgetTracker` tracks per-slot estimated FLOPs (`2 * N * D` forward/generation, `6 * N * D` training), learner steps, generated tokens, and wall-clock seconds separately. FLOPs fields on `ComputeBudgetTracker`, `StepEvent` (`source_gen_flops`, `source_train_flops`, `learner_flops`), and `EvalEvent` (`cumulative_flops`) are typed `float | None`. Propagate `None` to totals whenever any slot has unknown FLOPs; never coerce unknown FLOPs to `0.0`. Raise `RecipeValidationError` loudly if `max_total_flops` is configured while any slot reports unknown FLOPs.
-* **Telemetry & run directory schema:** Core ships zero plotting or external tracking dependencies. Every run emits `StepEvent` and `EvalEvent` to registered read-only `Observer`s. Built-in `JsonlObserver` writes a stable run layout:
-```text
-runs/<run_id>/
-├── manifest.json       # Resolved config, canonical hash, git SHA/diff, versions, seed
-├── events.jsonl        # Schema-versioned StepEvent & EvalEvent stream
-├── samples.parquet     # Periodic snapshots of generated Examples + scores
-└── checkpoints/        # Atomic step_XXXXXX directories
-
-```
+* **Telemetry & run directory schema:** Core ships zero plotting or external tracking dependencies. `LoopDriver` emits `StepEvent` to registered read-only `Observer`s, which also accept `EvalEvent` from evaluation callers. Built-in `JsonlObserver` writes the layout shown in "Runtime Flow & On-Disk Run Schema" below.
 
 
 `SignalResult.diagnostics` accepts `dict[str, float | list[float]]` so external plugins can persist 1D spectra or layer norms automatically.
+
+### Runtime Flow & On-Disk Run Schema
+
+`litl.core` re-exports the plugin records, protocols, errors, and registry API.
+Configuration, storage, execution, and telemetry APIs live in their named modules;
+`__all__` defines each public surface, and `_...` helpers are internal. Importing
+`litl.core` does not load NumPy, PyArrow, Torch, or runtime orchestration modules.
+
+The driver alone resolves store IDs, generates examples, and updates source
+weights. Steps are zero-based; intervals and checkpoint names count completed
+steps. Before each step the driver checks the cumulative budget:
+
+```text
+ 1. LoopContext(step, seed=recipe.loop.seed + step)
+    |
+ 2. optimizer.ask(ctx) -> GenerationSpec
+    |
+ 3. store.get_by_ids(spec.eval_example_ids) -> append to eval_batches["buffer"]
+    |
+ 4. generation cache lookup -> source.generate(spec, seed) on miss
+    |                         -> store.put_batch(examples) -> generated_ids
+    |
+ 5. signal.artifact_request() -> learner.probe(examples, eval_batches, steps, seed)
+    |                          (deterministic stateless cache, or stateful probe)
+    |
+ 6. signal.compute(artifacts, ctx) -> SignalResult
+    |
+ 7. optimizer.tell(spec, generated_ids, signal) -> UpdateDirective | None
+    |
+ 8. directive -> store.get_by_ids(ids) -> WeightUpdate -> source.update_weights()
+    |           (None skips the update and reports exactly 0.0 training FLOPs)
+    |
+ 9. budget.record_step(compute, tokens, learner_steps, elapsed seconds)
+    |
+10. observer.on_step(StepEvent); periodic JsonlObserver.record_samples()
+    |
+11. periodic checkpoint: step_XXXXXX.tmp/ -> os.replace -> step_XXXXXX/
+```
+
+A generation cache hit is usable only if every cached ID is in the current store
+view; payloads are read from the store, never duplicated in the cache. Stateful
+learners always execute probes: `trajectory_key` chains their batch/config/hook
+history because cached artifacts cannot replay weight transitions. Independent
+`source_trajectory_key` chains successful source updates, invalidating generation
+keys even with stateless learners and a shared cache. Both keys enter generation
+configuration and survive checkpoints. Optional flags use explicit defaults:
+`is_deterministic=True`, `cache_version="1"`, `requires_stateful_probe=False`.
+
+```text
+runs/<run_id>/
+|-- manifest.json                   # Resolved recipe/hash, seed, versions, git/plugins
+|-- events.jsonl                    # Flushed schema-versioned step/eval records
+|-- samples.parquet                 # Created on a configured sample interval
+|-- store/
+|   |-- index.json                  # Authoritative ID -> shard/row view
+|   `-- shard-<uuid>.parquet         # Immutable payloads; retained across rollbacks
+|-- cache/
+|   |-- index.json                  # Persistent least-to-most-recent access order
+|   |-- generation-<sha256>.json     # IDs and accounting only
+|   `-- probe-<sha256>.json          # Detached probe artifacts
+`-- checkpoints/
+    `-- step_XXXXXX/                # Six-digit completed-step count
+        |-- state.json             # Control state and snapshot references
+        |-- learner/               # Plugin-defined snapshot layout
+        `-- source/                # Trainable sources only; plugin-defined layout
+```
+
+Checkpoint `state.json` contains version, completed steps, both trajectory keys,
+budget state, store index view, source/optimizer control state, Python/NumPy and
+optional Torch CPU RNG state, and relative learner/source snapshot references.
+Control state uses the plain-value JSON codec; framework weights stay in plugin
+snapshot files. Snapshot paths must stay inside the staging directory; `.tmp`
+files/directories are cleaned on failure. Checkpoints reference store shards and
+are not standalone copies of the run. Storage/cache assume one writer; shard
+immutability preserves old checkpoint views, while cache eviction uses persisted
+logical access order, independent of wall-clock time.
+
+On resume the driver restores store/budget/control state, learner/source snapshots,
+and trajectory keys, then rewinds built-in events and samples to completed steps.
+It invokes `on_run_start` and restores RNG streams **last**, after all restoration
+and startup I/O, before the next step. `on_run_end` runs in `finally`, including
+error exits. Unknown FLOPs remain `None` (JSON `null`); `0.0` means known zero work.
+Unknown compute under a FLOPs cap raises before budget counters change.
 
 ### Explicit Non-Goals (Deferred to v1.1 / v2)
 

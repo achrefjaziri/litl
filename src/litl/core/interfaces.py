@@ -1,14 +1,21 @@
 """Framework-independent records and structural plugin contracts.
 
-Records are shallowly frozen: their fields cannot be reassigned, and mutable
-payloads belong to each instance. Consumers, particularly observers, must treat
-payloads as read-only. Metadata and plugin state must contain only plain Python,
-NumPy, or Pydantic values; framework tensors stay within their owning plugin.
+Records are shallowly frozen; consumers must treat nested payloads as read-only.
+Boundaries accept plain Python, NumPy, or Pydantic values, never framework tensors.
+For persistence, convert Pydantic models to plain values supported by the codec.
+Control state from state_dict() must be a plain, JSON-safe mapping (NumPy and
+other supported values are tagged by dumps_plain). Framework weights belong in
+snapshot()/restore() files, not control state. Learner has no state_dict method.
 
-Optional plugin flags are deliberately absent from protocols. Callers read
-is_deterministic, cache_version, and requires_stateful_probe with getattr and an
-explicit default. Capability compatibility uses required <= available sets;
-individual capabilities have no implied hierarchy.
+Optional class flags are deliberately absent from protocols. Callers use
+getattr(plugin, "is_deterministic", True), getattr(plugin, "cache_version", "1"),
+and getattr(signal_cls, "requires_stateful_probe", False). A false determinism
+flag bypasses cache reuse; version changes invalidate keys. Capability checks
+use required <= available sets, with no hierarchy among operations.
+
+FLOPs are counts of floating-point operations: None means unknown, while 0.0
+means known zero work. Unknown compute propagates to totals and is invalid under
+a total-FLOPs cap. Durations use seconds; steps and token counts are nonnegative.
 """
 
 from collections.abc import Callable
@@ -19,9 +26,45 @@ from typing import Any, ClassVar, Protocol, runtime_checkable
 
 from pydantic import BaseModel
 
+__all__ = [
+    "ArtifactRequest",
+    "Capability",
+    "CheckpointRef",
+    "DatasetRef",
+    "EvalEvent",
+    "Evaluator",
+    "Example",
+    "GenerationResult",
+    "GenerationSpec",
+    "HookSpec",
+    "Learner",
+    "LoopContext",
+    "Observer",
+    "Optimizer",
+    "ProbeArtifacts",
+    "ProbeMode",
+    "Provenance",
+    "RLEnvironment",
+    "SamplingParams",
+    "Signal",
+    "SignalResult",
+    "Source",
+    "StepEvent",
+    "TrainableSource",
+    "Trainer",
+    "Trajectory",
+    "UpdateDirective",
+    "UpdateResult",
+    "WeightUpdate",
+]
+
 
 class Capability(StrEnum):
-    """Independent source operations, combined by set inclusion."""
+    """Independent source operations, combined by set inclusion.
+
+    FILTERABLE, CONDITIONABLE, and TRAINABLE imply no other capability. Optimizer
+    requirements must be a subset of the source's declared operations.
+    """
 
     FILTERABLE = "filterable"
     CONDITIONABLE = "conditionable"
@@ -29,7 +72,11 @@ class Capability(StrEnum):
 
 
 class ProbeMode(StrEnum):
-    """Whether learner state persists between probes."""
+    """Whether training changes persist after a learner probe.
+
+    STATELESS resets weights between probes; STATEFUL retains the transition and
+    must execute every probe even when matching artifacts are cached.
+    """
 
     STATELESS = "stateless"
     STATEFUL = "stateful"
@@ -37,7 +84,12 @@ class ProbeMode(StrEnum):
 
 @dataclass(frozen=True)
 class SamplingParams:
-    """Sampling settings recorded for exact log-probability recomputation."""
+    """Recorded sampling policy for exact log-probability recomputation.
+
+    Temperature rescales logits; top_p is nucleus mass and top_k is a token cap
+    (0 disables the cap). Plugins validate supported ranges and truncation rules;
+    this record itself does not validate values.
+    """
 
     temperature: float = 1.0
     top_p: float = 1.0
@@ -46,7 +98,11 @@ class SamplingParams:
 
 @dataclass(frozen=True)
 class Provenance:
-    """Origin and random seed of an example, with optional sampling settings."""
+    """Example origin, generation seed, and optional recorded sampling policy.
+
+    sampling_params=None means no sampling policy was recorded, not default
+    sampling. Metadata contains detached, serializable provenance details.
+    """
 
     source: str
     seed: int
@@ -56,10 +112,14 @@ class Provenance:
 
 @dataclass(frozen=True)
 class Example:
-    """A modality-agnostic payload with provenance and descriptive metadata.
+    """A stable ID and modality-specific payload owned by the source.
 
-    Payloads hold text, chat messages, or non-text data using plain Python,
-    NumPy, or Pydantic values. Framework tensors remain inside plugins.
+    Payload conventions include {"text": "..."}, {"messages": [{"role": "user",
+    "content": "..."}]}, or {"values": numpy_array, "timestamps": [...]}. These are
+    conventions, not enforced schemas; source and learner must agree on keys and
+    units. Convert tensors to detached plain/NumPy values before returning.
+    IDs are unique within the current store view. Consumers must not mutate
+    payload, provenance, or metadata despite the shallowly frozen container.
     """
 
     id: str
@@ -70,7 +130,11 @@ class Example:
 
 @dataclass(frozen=True)
 class GenerationResult:
-    """Generated examples and measured compute; None means unknown FLOPs."""
+    """Generated examples plus per-call token and compute accounting.
+
+    FLOPs None means unknown; 0.0 means known zero operations. generated_tokens
+    counts generated tokens, not examples. Metrics contain finite scalar values.
+    """
 
     examples: tuple[Example, ...]
     generated_tokens: int = 0
@@ -80,7 +144,11 @@ class GenerationResult:
 
 @dataclass(frozen=True)
 class UpdateResult:
-    """Source weight-update accounting without framework-owned tensors."""
+    """Per-update source compute and detached scalar diagnostics.
+
+    FLOPs None means unknown, never zero. The driver reports 0.0 explicitly when
+    no update directive is issued; update implementations report their own cost.
+    """
 
     flops: float | None = None
     metrics: dict[str, float] = field(default_factory=dict)
@@ -88,7 +156,11 @@ class UpdateResult:
 
 @dataclass(frozen=True)
 class Trajectory:
-    """An ordered sequence of examples and their associated rewards."""
+    """Ordered examples paired one-to-one with rewards.
+
+    Raises:
+        ValueError: Example and reward lengths differ.
+    """
 
     examples: tuple[Example, ...]
     rewards: tuple[float, ...]
@@ -104,7 +176,12 @@ class Trajectory:
 
 @dataclass(frozen=True)
 class CheckpointRef:
-    """A checkpoint location, without exposing framework-owned state."""
+    """A path to plugin-owned on-disk state with plain metadata.
+
+    Snapshots created by LoopDriver must exist within its staging directory;
+    references are stored relative to the committed checkpoint. Framework weights
+    remain on disk rather than crossing slot boundaries.
+    """
 
     path: Path
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -112,7 +189,11 @@ class CheckpointRef:
 
 @dataclass(frozen=True)
 class DatasetRef:
-    """A persisted dataset location and optional named split."""
+    """A persisted dataset path, optional split, and detached metadata.
+
+    split=None leaves split selection to the consuming trainer. The record does
+    not open or validate the dataset.
+    """
 
     path: Path
     split: str | None = None
@@ -121,7 +202,12 @@ class DatasetRef:
 
 @dataclass(frozen=True)
 class GenerationSpec:
-    """An optimizer request; only the driver resolves evaluation example IDs."""
+    """Optimizer request for n examples and optional conditioning.
+
+    Only LoopDriver resolves eval_example_ids, preserving their order under the
+    "buffer" evaluation batch. Optimizers pass IDs rather than store handles.
+    conditioning=None requests the source's unconditioned behavior.
+    """
 
     id: str
     n: int
@@ -132,7 +218,14 @@ class GenerationSpec:
 
 @dataclass(frozen=True)
 class UpdateDirective:
-    """An optimizer's ordered example IDs and corresponding advantages."""
+    """Ordered stored IDs and per-example advantages returned by an optimizer.
+
+    Only LoopDriver resolves these IDs into a WeightUpdate. Returning None from
+    tell(), rather than an empty directive, skips a source update.
+
+    Raises:
+        ValueError: ID and advantage lengths differ.
+    """
 
     example_ids: tuple[str, ...]
     advantages: tuple[float, ...]
@@ -148,7 +241,14 @@ class UpdateDirective:
 
 @dataclass(frozen=True)
 class WeightUpdate:
-    """A directive resolved by the driver into examples for a trainable source."""
+    """Driver-resolved examples paired with advantages for source training.
+
+    Contains no store handle or framework tensors; source plugins consume the
+    examples without performing ID lookups themselves.
+
+    Raises:
+        ValueError: Example and advantage lengths differ.
+    """
 
     examples: tuple[Example, ...]
     advantages: tuple[float, ...]
@@ -164,7 +264,11 @@ class WeightUpdate:
 
 @dataclass(frozen=True)
 class LoopContext:
-    """Loop information supplied to plugins without driver-owned resources."""
+    """Zero-based step and deterministic step seed, without driver resources.
+
+    LoopDriver uses recipe.loop.seed + step. Metadata must remain read-only to
+    consumers and contain detached values.
+    """
 
     step: int
     seed: int
@@ -173,7 +277,17 @@ class LoopContext:
 
 @dataclass(frozen=True)
 class HookSpec:
-    """A lazy hook factory identified for caching by name, version, and config."""
+    """Lazy, read-only research hook identified by name, version, and config_hash.
+
+    The factory is not hashed; changing hook semantics requires a new identity.
+    Learners give hooks a dedicated torch.Generator stream. Derivative hooks use
+    torch.autograd.grad(..., create_graph=True), never backward(); retain_graph=True
+    is permitted only for subsequent derivatives. Detach diagnostics and explicitly
+    free all hook graph references and probe tensors before probe() exits, including
+    on exceptions. Remove handles in finally. Preserve parameter .grad tensors and
+    post-step weights bit-identically on CPU (within tolerance on GPU). No raw
+    framework tensors may appear in returned hook_results.
+    """
 
     name: str
     version: str
@@ -183,7 +297,12 @@ class HookSpec:
 
 @dataclass(frozen=True)
 class ArtifactRequest:
-    """Measurements and read-only hooks requested by a signal."""
+    """Signal-selected measurements and read-only hooks for a learner probe.
+
+    Pre/post losses refer to evaluation before/after probe training; the curve
+    contains per-training-step losses. False flags avoid unrequested measurements.
+    Hook identity participates in cache keys; hooks must satisfy HookSpec isolation.
+    """
 
     pre_eval_losses: bool = False
     post_eval_losses: bool = False
@@ -193,7 +312,12 @@ class ArtifactRequest:
 
 @dataclass(frozen=True)
 class ProbeArtifacts:
-    """Detached probe results with explicit evaluation timing."""
+    """Detached probe measurements with explicit evaluation timing and compute.
+
+    Loss mappings use evaluation batch names; train_loss_curve follows training
+    order. learner_steps counts updates, not examples. FLOPs None means unknown;
+    0.0 means known zero work. hook_results must hold no live tensors or graphs.
+    """
 
     pre_eval_losses: dict[str, float] = field(default_factory=dict)
     post_eval_losses: dict[str, float] = field(default_factory=dict)
@@ -205,7 +329,11 @@ class ProbeArtifacts:
 
 @dataclass(frozen=True)
 class SignalResult:
-    """A scalar optimization signal, its components, and scalar/vector diagnostics."""
+    """Scalar optimization value with detached components and diagnostics.
+
+    Values are finite; diagnostics contain scalars or one-dimensional float lists,
+    not tensors. Consumers must not mutate the nested mappings.
+    """
 
     value: float
     components: dict[str, float] = field(default_factory=dict)
@@ -214,7 +342,12 @@ class SignalResult:
 
 @dataclass(frozen=True)
 class StepEvent:
-    """A completed loop step; None denotes unknown compute, never zero compute."""
+    """Read-only telemetry for one completed, zero-based step.
+
+    Compute, tokens, learner_steps, and wall_clock_seconds describe this step,
+    not cumulative totals. FLOPs None means unknown, 0.0 means known zero work;
+    observers preserve None as null. schema_version identifies the record format.
+    """
 
     step: int
     spec_id: str
@@ -236,7 +369,11 @@ class StepEvent:
 
 @dataclass(frozen=True)
 class EvalEvent:
-    """Evaluation metrics with nullable cumulative compute and elapsed time."""
+    """Read-only evaluation telemetry at a zero-based loop step.
+
+    cumulative_flops is the run total or None when unknown; 0.0 is known zero.
+    wall_clock_seconds is elapsed run time in seconds. Metrics are finite scalars.
+    """
 
     step: int
     metrics: dict[str, float]
@@ -247,32 +384,84 @@ class EvalEvent:
 
 @runtime_checkable
 class Source(Protocol):
-    """Generate examples without owning the loop or its example store."""
+    """Generate examples only when called by LoopDriver; never own its store.
+
+    Declare capabilities and a Pydantic config_schema on the implementation class.
+    Use plain control state for reproducibility; trainable weights use snapshots.
+    Optional determinism/version flags follow this module's getattr conventions.
+    """
 
     capabilities: ClassVar[frozenset[Capability]]
     config_schema: ClassVar[type[BaseModel]]
 
-    def generate(self, spec: GenerationSpec, *, seed: int) -> GenerationResult: ...
+    def generate(self, spec: GenerationSpec, *, seed: int) -> GenerationResult:
+        """Generate a batch for the supplied seed without resolving store IDs.
 
-    def state_dict(self) -> dict[str, Any]: ...
+        Returns:
+            Examples with unique IDs/provenance and per-call token/FLOPs accounting.
+            FLOPs None means unknown, while 0.0 means known zero work.
+        """
+        ...
 
-    def load_state_dict(self, state: dict[str, Any]) -> None: ...
+    def state_dict(self) -> dict[str, Any]:
+        """Return plain, JSON-safe control state sufficient to resume generation.
+
+        Use codec-supported detached values; keep framework weights in snapshots.
+        The driver serializes this mapping separately from TrainableSource.snapshot().
+        """
+        ...
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore control state previously returned by state_dict().
+
+        Reject malformed state loudly. Framework weights are restored separately by
+        the driver through TrainableSource.restore(), after control state loading.
+        """
+        ...
 
 
 @runtime_checkable
 class TrainableSource(Source, Protocol):
-    """A source that can update weights using driver-resolved examples."""
+    """Source with driver-owned update calls and on-disk weight snapshots.
 
-    def update_weights(self, update: WeightUpdate) -> UpdateResult: ...
+    Declare TRAINABLE in capabilities. Snapshot/restore covers framework weights
+    and any backend state needed to reproduce subsequent updates.
+    """
 
-    def snapshot(self, output_dir: Path) -> CheckpointRef: ...
+    def update_weights(self, update: WeightUpdate) -> UpdateResult:
+        """Apply driver-resolved examples and advantages; return per-call compute.
 
-    def restore(self, checkpoint: CheckpointRef) -> None: ...
+        Never resolve IDs or mutate caller-owned examples. None FLOPs means unknown,
+        not a free update. Fail loudly on unsupported sampling or update contracts.
+        """
+        ...
+
+    def snapshot(self, output_dir: Path) -> CheckpointRef:
+        """Write restorable weights/backend state inside output_dir.
+
+        Returns:
+            A reference to an existing path within output_dir; metadata is plain.
+            Do not put tensors in state_dict() or consume training RNG streams.
+        """
+        ...
+
+    def restore(self, checkpoint: CheckpointRef) -> None:
+        """Restore weights/backend state from a snapshot reference.
+
+        Fail loudly for missing or incompatible files. LoopDriver restores global
+        RNG streams after all slot restore calls and observer startup.
+        """
+        ...
 
 
 @runtime_checkable
 class Learner(Protocol):
-    """Probe examples and expose checkpoint references instead of raw tensors."""
+    """Probe examples with detached outputs and plugin-owned on-disk weights.
+
+    STATELESS probes reset weights; STATEFUL probes persist updates. Honor requested
+    measurements and HookSpec cleanup, even when a hook fails. Do not retain store
+    handles, expose tensors, or advance unrelated global RNG streams.
+    """
 
     mode: ClassVar[ProbeMode]
     config_schema: ClassVar[type[BaseModel]]
@@ -285,88 +474,184 @@ class Learner(Protocol):
         request: ArtifactRequest,
         steps: int,
         seed: int,
-    ) -> ProbeArtifacts: ...
+    ) -> ProbeArtifacts:
+        """Train for steps updates and measure requested pre/post evaluation losses.
 
-    def snapshot(self, output_dir: Path) -> CheckpointRef: ...
+        Args:
+            examples: Training batch resolved by the driver.
+            eval_batches: Named, read-only evaluation batches, including any buffer.
+            request: Measurement flags and isolated read-only hooks.
+            steps: Number of learner updates, not a token count.
+            seed: Seed for reproducible probe-local randomness.
 
-    def restore(self, checkpoint: CheckpointRef) -> None: ...
+        Returns:
+            Detached measurements, actual update count, and FLOPs (None if unknown).
+            All hook graphs and handles must be released before returning or raising.
+        """
+        ...
+
+    def snapshot(self, output_dir: Path) -> CheckpointRef:
+        """Persist weights and backend state needed to reproduce the next probe.
+
+        Return an existing path inside output_dir; never expose framework tensors
+        in the reference. Snapshot I/O must not change the training trajectory.
+        """
+        ...
+
+    def restore(self, checkpoint: CheckpointRef) -> None:
+        """Restore a prior snapshot, rejecting missing or incompatible state.
+
+        LoopDriver restores global RNG streams last, after this method and all other
+        checkpoint/startup I/O. Learner control state belongs in its snapshot.
+        """
+        ...
 
 
 @runtime_checkable
 class Signal(Protocol):
-    """Request artifacts and compute a signal without mutating learner state."""
+    """Pure measurement-to-reward mapping with no ownership of learner state.
+
+    Declare config_schema; requires_stateful_probe is optional and defaults to
+    False via getattr. artifact_request() declares all required measurements.
+    """
 
     config_schema: ClassVar[type[BaseModel]]
 
-    def artifact_request(self) -> ArtifactRequest: ...
+    def artifact_request(self) -> ArtifactRequest:
+        """Declare measurements and isolated hooks required to compute the signal."""
+        ...
 
-    def compute(self, artifacts: ProbeArtifacts, ctx: LoopContext) -> SignalResult: ...
+    def compute(self, artifacts: ProbeArtifacts, ctx: LoopContext) -> SignalResult:
+        """Compute a finite scalar signal without mutating artifacts or context.
+
+        Return only detached components/diagnostics. Equal inputs must yield equal
+        outputs; missing required artifacts should fail loudly.
+        """
+        ...
 
 
 @runtime_checkable
 class Optimizer(Protocol):
-    """Ask for generation and return ID-based updates through the driver."""
+    """Choose generation requests and ID-based updates without owning execution.
+
+    Declare required_capabilities as an independent subset of source capabilities.
+    Store replay-buffer IDs in plain control state, never duplicated payloads or
+    store handles. Only LoopDriver generates, resolves IDs, and updates weights.
+    """
 
     required_capabilities: ClassVar[frozenset[Capability]]
     config_schema: ClassVar[type[BaseModel]]
 
-    def ask(self, ctx: LoopContext) -> GenerationSpec: ...
+    def ask(self, ctx: LoopContext) -> GenerationSpec:
+        """Choose the next generation spec from context and optimizer control state."""
+        ...
 
     def tell(
         self,
         spec: GenerationSpec,
         generated_ids: tuple[str, ...],
         signal: SignalResult,
-    ) -> UpdateDirective | None: ...
+    ) -> UpdateDirective | None:
+        """Consume the signal and persisted IDs in generation order.
 
-    def state_dict(self) -> dict[str, Any]: ...
+        Returns:
+            An ID-based update directive, or None to skip source training (known
+            source_train_flops=0.0). Never call source operations or resolve IDs here.
+        """
+        ...
 
-    def load_state_dict(self, state: dict[str, Any]) -> None: ...
+    def state_dict(self) -> dict[str, Any]:
+        """Return plain, JSON-safe optimizer control state, including buffer IDs.
+
+        No framework tensors or duplicated example payloads; use detached values
+        supported by the plain codec for reproducible checkpoint restoration.
+        """
+        ...
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore control state and buffer IDs; reject malformed state loudly."""
+        ...
 
 
 @runtime_checkable
 class RLEnvironment(Protocol):
-    """An environment exchanging plain observations, actions, and rewards."""
+    """Interactive plain-value observations/actions for environment-based training.
+
+    Framework tensors remain inside the environment implementation. Declare a
+    Pydantic config_schema and use explicit seeds for reset reproducibility.
+    """
 
     config_schema: ClassVar[type[BaseModel]]
 
-    def reset(self, *, seed: int) -> dict[str, Any]: ...
+    def reset(self, *, seed: int) -> dict[str, Any]:
+        """Reset the episode with the supplied seed and return a plain observation."""
+        ...
 
     def step(
         self, action: dict[str, Any]
-    ) -> tuple[dict[str, Any], float, bool, dict[str, Any]]: ...
+    ) -> tuple[dict[str, Any], float, bool, dict[str, Any]]:
+        """Apply an action without exposing framework state.
+
+        Returns:
+            Next observation, scalar reward, episode-done flag, and plain info mapping.
+        """
+        ...
 
 
 @runtime_checkable
 class Trainer(Protocol):
-    """Train from either a persisted dataset or an interactive environment."""
+    """Train from a persisted dataset or an interactive environment.
+
+    Declare config_schema and reject unsupported target kinds loudly. Framework
+    weights stay in checkpoint files, not boundary values.
+    """
 
     config_schema: ClassVar[type[BaseModel]]
 
     def train(
         self, target: DatasetRef | RLEnvironment, output_dir: Path
-    ) -> CheckpointRef: ...
+    ) -> CheckpointRef:
+        """Train on target, writing a restorable checkpoint beneath output_dir."""
+        ...
 
 
 @runtime_checkable
 class Evaluator(Protocol):
-    """Evaluate a checkpoint and return named scalar metrics."""
+    """Read a checkpoint and report named scalar metrics without changing weights.
+
+    Declare config_schema; evaluation internals may use frameworks, but outputs
+    contain only finite Python floats.
+    """
 
     config_schema: ClassVar[type[BaseModel]]
 
-    def evaluate(self, checkpoint: CheckpointRef) -> dict[str, float]: ...
+    def evaluate(self, checkpoint: CheckpointRef) -> dict[str, float]:
+        """Evaluate checkpoint files; return detached metrics or fail on bad input."""
+        ...
 
 
 @runtime_checkable
 class Observer(Protocol):
-    """Consume run data read-only without owning or controlling the loop."""
+    """Consume telemetry read-only; never control or perturb loop execution.
+
+    Callbacks must preserve input values and random streams. Declare config_schema;
+    resource cleanup belongs in on_run_end(), including exceptional run exits.
+    """
 
     config_schema: ClassVar[type[BaseModel]]
 
-    def on_run_start(self, manifest: dict[str, Any]) -> None: ...
+    def on_run_start(self, manifest: dict[str, Any]) -> None:
+        """Initialize telemetry from the manifest before stepping or resuming."""
+        ...
 
-    def on_step(self, event: StepEvent) -> None: ...
+    def on_step(self, event: StepEvent) -> None:
+        """Consume one completed step, preserving None versus 0.0 FLOPs."""
+        ...
 
-    def on_eval(self, event: EvalEvent) -> None: ...
+    def on_eval(self, event: EvalEvent) -> None:
+        """Consume evaluation metrics, preserving unknown cumulative FLOPs as None."""
+        ...
 
-    def on_run_end(self, summary: dict[str, Any]) -> None: ...
+    def on_run_end(self, summary: dict[str, Any]) -> None:
+        """Release resources on success or error without mutating the summary."""
+        ...

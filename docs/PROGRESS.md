@@ -27,6 +27,9 @@ Only verified work is complete. Step 0 was verified with `uv sync --all-groups &
 - [x] Step 7 — LocalExecutor, reproducibility manifest, and CLI smoke (verified).
   - Synchronous Future execution, atomic manifests with git state and unloaded entry-point metadata, and lazy argparse search with typed plugin construction, built-in telemetry, and checkpoint/run-directory resume. Non-finite recipe values fail before manifest replacement.
   - `uv sync --all-groups` installed the console script; `make check` passed (Ruff lint/format, strict mypy, 600 tests), `uv run litl --help` succeeded, and `uv run pytest tests/smoke/test_cli.py -v` passed all 29 unchanged Pass A cases. Console/module help measured about 0.09 seconds; fresh imports load neither torch nor pyarrow. No test files modified.
+- [x] Step 7.5 — Public API clarity and docstrings (verified).
+  - Explicit module exports and lightweight `litl.core` plugin re-exports; documented ownership, state/snapshots, nullable FLOPs, hooks, cache/rollback semantics, and the 11-step runtime/on-disk schema, with a ten-line external contract guide.
+  - `make check` passed (Ruff lint/format, strict mypy, 600 tests). AST comparison confirmed unchanged existing runtime bodies, imports, signatures, and defaults; tests are unchanged. Fresh core/CLI imports load no NumPy, PyArrow, Torch, or storage/execution modules.
 - [ ] Step 8 — HFSource and unbiased log-probability recomputation.
 - [ ] Step 9 — HFLearner and second-order hook isolation with explicit graph cleanup.
 - [ ] Step 10 — EpiplexitySignal and ReinforceOptimizer; mandatory upstream-default verification first.

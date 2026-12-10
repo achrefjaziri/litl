@@ -17,6 +17,11 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
 
+__all__ = [
+    "main",
+]
+
+
 def _instantiate(cls: type[Any], params: BaseModel) -> Any:
     factory = getattr(cls, "from_config", None)
     if factory is not None:
@@ -102,7 +107,25 @@ def _search(args: argparse.Namespace, registry: PluginRegistry) -> int:
 def main(
     argv: Sequence[str] | None = None, *, registry: PluginRegistry = default_registry
 ) -> int:
-    """Return 1 for known run errors; argparse owns help and syntax exit codes."""
+    """Parse search arguments and run/resume a validated recipe.
+
+    Uses typed plugin parameters (from_config when present, otherwise keyword
+    fields) and always attaches built-in JSONL telemetry. --resume accepts a
+    checkpoint or the latest completed checkpoint under a run directory. Without
+    --out, resume writes to the checkpoint's owning run; new runs use runs/<uuid>.
+    Runtime storage/execution dependencies load only after argument parsing.
+
+    Args:
+        argv: Arguments excluding the executable; None reads sys.argv[1:].
+        registry: Plugin registry for recipe validation and construction.
+
+    Returns:
+        0 on success; 1 after printing LitlError or FileNotFoundError to stderr.
+        Unexpected exceptions are not caught.
+
+    Raises:
+        SystemExit: argparse handles --help (0) and invalid command syntax (2).
+    """
     parser = argparse.ArgumentParser(
         prog="litl", description="Learner-in-the-loop synthetic data search"
     )

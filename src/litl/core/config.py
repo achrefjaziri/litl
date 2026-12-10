@@ -16,9 +16,23 @@ from litl.core.errors import CapabilityMismatchError, RecipeValidationError
 from litl.core.interfaces import Capability, ProbeMode
 from litl.core.registry import PluginRegistry, SlotKind, default_registry
 
+__all__ = [
+    "BudgetConfig",
+    "LoopConfig",
+    "RecipeConfig",
+    "SlotConfig",
+    "ValidatedRecipe",
+    "load_recipe",
+    "validate_recipe",
+]
+
 
 class SlotConfig(BaseModel):
-    """Select a plugin and its schema-specific parameters."""
+    """Frozen plugin selection and schema-specific parameter mapping.
+
+    Unknown top-level fields are forbidden. params is validated against the
+    selected plugin's config_schema by validate_recipe(), not at construction.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -27,7 +41,15 @@ class SlotConfig(BaseModel):
 
 
 class BudgetConfig(BaseModel):
-    """Require at least one strictly positive stopping bound."""
+    """Frozen stopping bounds: loop steps, FLOPs, and elapsed seconds.
+
+    At least one bound must be set and every supplied bound must be positive.
+    None disables that bound. The driver stops after crossing a bound, so a
+    single step can overshoot a FLOPs/time limit.
+
+    Raises:
+        pydantic.ValidationError: Bounds are missing, nonpositive, or fields unknown.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -37,6 +59,11 @@ class BudgetConfig(BaseModel):
 
     @model_validator(mode="after")
     def require_bound(self) -> Self:
+        """Validate that at least one stopping criterion is enabled.
+
+        Raises:
+            ValueError: All bounds are None (wrapped by Pydantic during construction).
+        """
         if (
             self.max_steps is None
             and self.max_total_flops is None
@@ -50,7 +77,14 @@ class BudgetConfig(BaseModel):
 
 
 class LoopConfig(BaseModel):
-    """Loop scheduling and reproducibility settings."""
+    """Frozen loop scheduling with positive batch/probe/interval counts.
+
+    Steps are zero-based; intervals trigger on completed steps (step + 1).
+    sample_log_every=None disables sample logging. seed anchors per-step seeds.
+
+    Raises:
+        pydantic.ValidationError: A count is nonpositive or fields are invalid.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -62,7 +96,12 @@ class LoopConfig(BaseModel):
 
 
 class RecipeConfig(BaseModel):
-    """Compose plugins without constructing their runtime instances."""
+    """Frozen composition of plugins without constructing runtime instances.
+
+    Unknown fields are forbidden. Nested params and observer lists are shallowly
+    mutable and should be treated as read-only after validation. Hashing includes
+    all resolved fields and defaults.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -79,7 +118,11 @@ class RecipeConfig(BaseModel):
     observers: list[SlotConfig] = Field(default_factory=list)
 
     def canonical_hash(self) -> str:
-        """Hash all resolved fields as compact, sorted UTF-8 JSON."""
+        """Return the SHA-256 hex digest of compact, sorted UTF-8 recipe JSON.
+
+        Includes resolved defaults, seed, and ordered observers; equivalent mapping
+        key order does not change the hash.
+        """
         canonical = json.dumps(
             self.model_dump(mode="json"),
             sort_keys=True,
@@ -91,7 +134,12 @@ class RecipeConfig(BaseModel):
 
 @dataclass(frozen=True)
 class ValidatedRecipe:
-    """Keep every plugin's validated parameters, including observers in order."""
+    """Recipe plus separately validated parameters for every configured slot.
+
+    observer_params preserves recipe order, including repeated observer types;
+    absent trainer/evaluator slots have None parameters. Frozen fields contain
+    models, not instantiated plugins.
+    """
 
     recipe: RecipeConfig
     source_params: BaseModel
@@ -120,7 +168,21 @@ def _validate_slot(
 def validate_recipe(
     recipe: RecipeConfig, registry: PluginRegistry = default_registry
 ) -> ValidatedRecipe:
-    """Validate schemas and class metadata without instantiating any plugin."""
+    """Validate parameter schemas and class metadata without instantiating plugins.
+
+    Checks required capability subsets and optional requires_stateful_probe.
+    Registry discovery can import plugin classes; it does not construct them.
+
+    Returns:
+        ValidatedRecipe with one parameter model per slot/observer.
+
+    Raises:
+        RecipeValidationError: Parameters or learner/signal mode are incompatible.
+        CapabilityMismatchError: Source capabilities omit optimizer requirements.
+        PluginNotFoundError: A configured plugin is not registered.
+        PluginConflictError: Discovery finds conflicting registrations.
+        ImportError: A discovered plugin cannot import.
+    """
     source_cls, source_params = _validate_slot(
         recipe.source, SlotKind.SOURCE, "source", registry
     )
@@ -232,7 +294,24 @@ def load_recipe(
     overrides: Sequence[str] = (),
     registry: PluginRegistry = default_registry,
 ) -> ValidatedRecipe:
-    """Load YAML, apply typed overrides in order, and validate every slot."""
+    """Load YAML, apply typed dot-path overrides in order, and validate all slots.
+
+    Args:
+        path: Recipe YAML file with a mapping root.
+        overrides: Ordered key=value entries; values are parsed as YAML. List
+            indices must be nonnegative and already exist.
+        registry: Plugin class registry used for schema and compatibility checks.
+
+    Returns:
+        Resolved recipe and validated per-plugin parameter models.
+
+    Raises:
+        FileNotFoundError: The recipe file is missing.
+        RecipeValidationError: YAML, overrides, schemas, or compatibility are invalid.
+        PluginNotFoundError: A configured plugin is unavailable.
+        PluginConflictError: Entry-point discovery finds a duplicate.
+        ImportError: A discovered plugin cannot import.
+    """
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:

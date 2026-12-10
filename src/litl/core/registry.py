@@ -6,9 +6,19 @@ from typing import Any
 
 from litl.core.errors import PluginConflictError, PluginNotFoundError
 
+__all__ = [
+    "PluginRegistry",
+    "SlotKind",
+    "default_registry",
+]
+
 
 class SlotKind(StrEnum):
-    """Plugin slots and their entry-point namespaces."""
+    """Public slot identifiers and their installed entry-point namespaces.
+
+    Values are plural registry keys (including envs); entrypoint_group prefixes
+    them with litl. Observers retain independent configurations in recipe order.
+    """
 
     SOURCE = "sources"
     LEARNER = "learners"
@@ -21,13 +31,20 @@ class SlotKind(StrEnum):
 
     @property
     def entrypoint_group(self) -> str:
+        """Return the installed entry-point group, such as litl.sources."""
         return f"litl.{self.value}"
 
 
 class PluginRegistry:
-    """Store plugin classes and discover installed plugins only when requested."""
+    """Isolated class registry with lazy, once-per-slot entry-point discovery.
+
+    Registries never instantiate plugins. get() and list_plugins() may load plugin
+    modules; default_registry is the shared process registry. Use a fresh instance
+    for isolated tests or application-specific registrations.
+    """
 
     def __init__(self) -> None:
+        """Create an empty registry with no discovered entry-point groups."""
         self._plugins: dict[SlotKind, dict[str, type[Any]]] = {
             kind: {} for kind in SlotKind
         }
@@ -36,7 +53,12 @@ class PluginRegistry:
     def register(
         self, kind: SlotKind, name: str, cls: type[Any], *, override: bool = False
     ) -> None:
-        """Register a class, requiring explicit permission to replace a name."""
+        """Register a class under one slot/name without instantiating it.
+
+        Raises:
+            ValueError: The name is empty or whitespace-only.
+            PluginConflictError: The name exists and override is False.
+        """
         if not name.strip():
             raise ValueError("Plugin name must not be empty or whitespace-only")
         plugins = self._plugins[kind]
@@ -50,7 +72,13 @@ class PluginRegistry:
         plugins[name] = cls
 
     def load_entrypoints(self, kind: SlotKind | None = None) -> None:
-        """Load each requested group once, marking it loaded only on success."""
+        """Load a slot, or all slots when kind is None; mark each only on success.
+
+        Raises:
+            PluginConflictError: An entry point collides with a registered name.
+            ImportError: A plugin cannot import; other entry-point failures also
+                propagate. Registrations completed before a failure are not undone.
+        """
         kinds = (kind,) if kind is not None else tuple(SlotKind)
         for slot in kinds:
             if slot in self._loaded:
@@ -60,7 +88,13 @@ class PluginRegistry:
             self._loaded.add(slot)
 
     def get(self, kind: SlotKind, name: str) -> type[Any]:
-        """Return a plugin class or report the available names for its slot."""
+        """Discover a slot if needed and return the named plugin class.
+
+        Raises:
+            PluginNotFoundError: The name is missing; reports sorted available names.
+            PluginConflictError: Discovery finds duplicate registrations.
+            ImportError: An entry-point module cannot import.
+        """
         if kind not in self._loaded:
             self.load_entrypoints(kind)
         plugins = self._plugins[kind]
@@ -73,7 +107,12 @@ class PluginRegistry:
         return plugins[name]
 
     def list_plugins(self, kind: SlotKind) -> tuple[str, ...]:
-        """Return sorted names after discovering the requested slot."""
+        """Discover a slot if needed and return its names in sorted order.
+
+        Raises:
+            PluginConflictError: Discovery finds duplicate registrations.
+            ImportError: An entry-point module cannot import.
+        """
         if kind not in self._loaded:
             self.load_entrypoints(kind)
         return tuple(sorted(self._plugins[kind]))

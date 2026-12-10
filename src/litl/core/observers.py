@@ -12,8 +12,21 @@ from pydantic import BaseModel, ConfigDict, Field
 from litl.core.interfaces import EvalEvent, Example, SignalResult, StepEvent
 from litl.core.store import _atomic_file, _atomic_write_bytes, _json_text, dumps_plain
 
+__all__ = [
+    "JsonlObserver",
+    "JsonlObserverConfig",
+]
+
 
 class JsonlObserverConfig(BaseModel):
+    """Frozen output location and optional positive sample interval.
+
+    sample_log_every=None disables sample writes; extra fields are forbidden.
+
+    Raises:
+        pydantic.ValidationError: Fields or the positive interval are invalid.
+    """
+
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     run_dir: Path
@@ -21,16 +34,27 @@ class JsonlObserverConfig(BaseModel):
 
 
 class JsonlObserver:
-    """Append complete, flushed event lines; keep no open file across callbacks."""
+    """Single-writer, read-only telemetry with flushed schema-versioned JSON lines.
+
+    Every callback closes its files; non-finite JSON numbers fail and None FLOPs
+    remain null. Periodic samples and rewind operations use sibling .tmp files
+    committed by os.replace. Inputs and random streams are never mutated.
+    """
 
     config_schema: ClassVar[type[BaseModel]] = JsonlObserverConfig
 
     def __init__(self, run_dir: Path, *, sample_log_every: int | None = None) -> None:
+        """Validate output settings without opening persistent file handles.
+
+        Raises:
+            pydantic.ValidationError: The directory or sample interval is invalid.
+        """
         config = JsonlObserverConfig(run_dir=run_dir, sample_log_every=sample_log_every)
         self.run_dir = config.run_dir
         self.sample_log_every = config.sample_log_every
 
     def on_run_start(self, manifest: dict[str, Any]) -> None:
+        """Create the directory and event file without truncating existing records."""
         self.run_dir.mkdir(parents=True, exist_ok=True)
         (self.run_dir / "events.jsonl").touch(exist_ok=True)
 
@@ -42,18 +66,43 @@ class JsonlObserver:
             stream.flush()
 
     def on_step(self, event: StepEvent) -> None:
+        """Append and flush a schema-versioned step line, preserving null FLOPs.
+
+        Raises:
+            ValueError: An event contains a non-finite JSON number.
+            TypeError: An event contains a value not supported by JSON.
+            OSError: Writing the event fails.
+        """
         self._append("step", event)
 
     def on_eval(self, event: EvalEvent) -> None:
+        """Append and flush a schema-versioned evaluation line.
+
+        Raises:
+            ValueError: An event contains a non-finite JSON number.
+            TypeError: An event contains a value not supported by JSON.
+            OSError: Writing the event fails.
+        """
         self._append("eval", event)
 
     def on_run_end(self, summary: dict[str, Any]) -> None:
         # Every write is already flushed and closed, including exceptional exits.
+        """Complete the lifecycle; all writes are already flushed and closed."""
         pass
 
     def record_samples(
         self, step: int, examples: Sequence[Example], signal: SignalResult
     ) -> None:
+        """Append snapshots when (step + 1) is a configured sample interval multiple.
+
+        Disabled/off-interval calls do not write. The atomic Parquet replacement keeps
+        step, ID, provenance, dumps_plain payload, and scalar signal_value per example.
+
+        Raises:
+            ValueError: step is invalid or a logged signal is non-finite.
+            TypeError: A logged payload is unsupported by the plain codec.
+            OSError: Reading/writing samples fails; temporary files are cleaned.
+        """
         if type(step) is not int or step < 0:
             raise ValueError("Sample step must be a non-negative integer")
         if self.sample_log_every is None or (step + 1) % self.sample_log_every:
@@ -92,7 +141,16 @@ class JsonlObserver:
             pq.write_table(table, temporary)
 
     def rewind(self, completed_steps: int) -> None:
-        """Discard abandoned future records while retaining earlier event bytes."""
+        """Drop events and samples with step >= completed_steps for checkpoint resume.
+
+        Each changed file is replaced atomically; this is not a transaction across
+        both files. Retained event lines keep their exact bytes. Missing files need
+        no action; failed replacements clean their temporary files.
+
+        Raises:
+            ValueError: The step count or recorded event JSON/step is invalid.
+            OSError: Reading or replacing telemetry fails.
+        """
         if type(completed_steps) is not int or completed_steps < 0:
             raise ValueError("completed_steps must be a non-negative integer")
         events = self.run_dir / "events.jsonl"

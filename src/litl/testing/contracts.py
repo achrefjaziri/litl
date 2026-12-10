@@ -1,9 +1,29 @@
-"""Reusable, framework-independent pytest contracts for external plugins.
+"""Reusable pytest mixins for external plugins, without framework imports.
 
-Subclass a mixin in a pytest ``Test...`` class and supply its factory methods.
-Factories must provide fresh plugins and valid, nonempty inputs; capture helpers
-must return detached Python/NumPy/Pydantic values. Learner tests use the caller's
-``deterministic_cpu`` fixture (see the repository's tests/conftest.py).
+Factories must return fresh plugins and valid nonempty inputs. Capture helpers
+return detached Python/NumPy/Pydantic values. Override every factory required by
+your chosen mixin; inherited test methods enforce contracts with assertions.
+Learner tests require the caller's deterministic_cpu fixture (pin Python/NumPy
+and any installed framework RNGs, CPU threads, and deterministic algorithms).
+
+Example:
+    A ten-line source contract module, assuming your package supplies a source::
+
+        from litl.core import GenerationSpec, Source
+        from litl.testing.contracts import SourceContractTests
+        from my_plugin import MySource
+
+        class TestMySource(SourceContractTests):
+            def make_source(self) -> Source:
+                return MySource()
+
+            def make_generation_spec(self) -> GenerationSpec:
+                return GenerationSpec(id="contract", n=2)
+
+Run pytest on that module. Add TrainableSourceContractTests for weight updates
+and snapshots, or the corresponding mixin for each other implemented slot.
+None FLOPs means unknown; 0.0 means known zero. Hook checks enforce observable
+CPU isolation; backend-specific tests must additionally verify graph release.
 """
 
 import math
@@ -46,6 +66,15 @@ from litl.core.interfaces import (
     UpdateResult,
     WeightUpdate,
 )
+
+__all__ = [
+    "LearnerContractTests",
+    "ObserverContractTests",
+    "OptimizerContractTests",
+    "SignalContractTests",
+    "SourceContractTests",
+    "TrainableSourceContractTests",
+]
 
 
 def _assert_plain(value: Any) -> None:
@@ -155,15 +184,31 @@ def _unchanged_rng() -> Iterator[None]:
 
 
 class SourceContractTests:
-    """Override the two factories with a fresh source and a nonempty spec."""
+    """Verify schema, provenance, detached values, determinism, and control state.
+
+    Override make_source and make_generation_spec with fresh source/nonempty spec
+    factories. Determinism checks honor getattr(source, "is_deterministic", True).
+    Failures are assertions; missing factories raise NotImplementedError.
+    """
 
     def make_source(self) -> Source:
+        """Return a fresh source with valid config and isolated mutable control state.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def make_generation_spec(self) -> GenerationSpec:
+        """Return a valid generation request for a nonempty example batch.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def test_source_structure(self) -> None:
+        """Assert structural conformance, capability-set types, and config_schema."""
         src = self.make_source()
         assert isinstance(src, Source)
         assert isinstance(src.capabilities, frozenset)
@@ -171,6 +216,7 @@ class SourceContractTests:
         _assert_schema(src)
 
     def test_source_generation(self) -> None:
+        """Assert frozen examples, provenance, plain payloads, and accounting."""
         result = self.make_source().generate(self.make_generation_spec(), seed=17)
         assert isinstance(result, GenerationResult)
         assert isinstance(result.examples, tuple) and result.examples
@@ -198,6 +244,7 @@ class SourceContractTests:
                     setattr(example, field.name, getattr(example, field.name))
 
     def test_source_determinism(self) -> None:
+        """Assert equal examples for equal seed/state when determinism is declared."""
         src = self.make_source()
         if not getattr(src, "is_deterministic", True):
             return
@@ -208,6 +255,7 @@ class SourceContractTests:
         _assert_equal(src.generate(spec, seed=17).examples, expected)
 
     def test_source_state_round_trip(self) -> None:
+        """Assert restored control state reproduces deterministic generation."""
         src = self.make_source()
         state = deepcopy(src.state_dict())
         spec = self.make_generation_spec()
@@ -219,6 +267,7 @@ class SourceContractTests:
             _assert_equal(src.generate(spec, seed=17).examples, expected)
 
     def test_source_plain_state(self) -> None:
+        """Assert control state remains detached before and after generation."""
         src = self.make_source()
         assert isinstance(src.state_dict(), dict)
         _assert_plain(src.state_dict())
@@ -227,15 +276,31 @@ class SourceContractTests:
 
 
 class TrainableSourceContractTests(SourceContractTests):
-    """Add a factory for a valid, effective update of the generated examples."""
+    """Extend source contracts with effective updates and snapshot restoration.
+
+    Return a fresh TrainableSource and override make_weight_update to provide a
+    valid effective update for supplied examples. Inherited source tests still run;
+    framework tensors must stay within the plugin.
+    """
 
     def make_source(self) -> TrainableSource:
+        """Return a fresh source with valid config and isolated mutable control state.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def make_weight_update(self, examples: tuple[Example, ...]) -> WeightUpdate:
+        """Return an effective update aligned with the supplied examples.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def test_trainable_source_update(self) -> None:
+        """Assert TRAINABLE capability, accounting, and detached state."""
         src = self.make_source()
         assert isinstance(src, TrainableSource)
         assert Capability.TRAINABLE in src.capabilities
@@ -247,6 +312,7 @@ class TrainableSourceContractTests(SourceContractTests):
         _assert_plain(src.state_dict())
 
     def test_trainable_source_checkpoint(self, tmp_path: Path) -> None:
+        """Assert snapshot restoration recovers state and deterministic generation."""
         src = self.make_source()
         spec = self.make_generation_spec()
         state = deepcopy(src.state_dict())
@@ -262,42 +328,82 @@ class TrainableSourceContractTests(SourceContractTests):
 
 @pytest.mark.usefixtures("deterministic_cpu")
 class LearnerContractTests:
-    """Supply fresh learners, nonempty inputs, hooks, and detached capture helpers.
+    """Verify probes, state/reset behavior, snapshots, and observable hook isolation.
 
-    The isolation hook must actually run and return detached diagnostics; the
-    failing hook must raise an Exception during execution. Capture helpers expose
-    weights and the last parameter gradients as copied Python/NumPy values.
-    Tests restore the same checkpoint before comparing hooked/unhooked probes.
+    Override all factories/capture helpers below; provide deterministic_cpu in the
+    calling test suite. Isolation hooks must execute and return detached results;
+    failing hooks must raise Exception. Captures copy weights/gradients to plain
+    values. Comparisons restore the same checkpoint and require exact CPU bits.
 
-    PyTorch derivative hooks must use torch.autograd.grad(..., create_graph=True),
-    never .backward(). Use retain_graph=True only for further derivatives, detach
-    results, and free all hook graphs/probe tensors before probe() exits, including
-    exceptional exits. Remove handles in finally. These framework-independent
-    checks verify observable isolation; backend tests must verify graph release.
+    Derivative hooks use torch.autograd.grad(..., create_graph=True), never
+    backward(). Use retain_graph=True only for further derivatives, detach results,
+    free graph references/probe tensors before probe() exits, and remove handles in
+    finally, even on failure. These framework-independent assertions observe
+    isolation; backend tests must verify graph release and dedicated generator use.
     """
 
     def make_learner(self) -> Learner:
+        """Return a fresh learner with reproducible weights and no active hooks.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def make_probe_examples(self) -> tuple[Example, ...]:
+        """Return a nonempty batch compatible with the learner payload convention.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def make_eval_batches(self) -> dict[str, tuple[Example, ...]]:
+        """Return named evaluation batches compatible with the learner.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def make_isolation_hook(self) -> HookSpec:
+        """Return a read-only hook that executes and reports detached diagnostics.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def make_failing_hook(self) -> HookSpec:
+        """Return a hook that raises Exception during execution to exercise cleanup.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def capture_learner_weights(self, learner: Learner) -> Any:
+        """Copy learner weights to detached plain values for bit-exact CPU comparison.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def capture_last_gradients(self, learner: Learner) -> Any:
+        """Copy last parameter gradients to detached values without modifying buffers.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def active_hook_count(self, learner: Learner) -> int:
+        """Return the number of registered hook handles; it must be zero after probes.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def _probe(
@@ -317,12 +423,16 @@ class LearnerContractTests:
         )
 
     def test_learner_structure(self) -> None:
+        """Assert structural learner conformance, explicit mode, and config_schema."""
         learner = self.make_learner()
         assert isinstance(learner, Learner)
         assert isinstance(getattr(type(learner), "mode", None), ProbeMode)
         _assert_schema(learner)
 
     def test_learner_probe(self) -> None:
+        """Assert requested measurements, exact step count, finite losses, and plain
+        results.
+        """
         result = self._probe(self.make_learner())
         assert isinstance(result, ProbeArtifacts)
         names = self.make_eval_batches().keys()
@@ -340,6 +450,7 @@ class LearnerContractTests:
         _assert_plain(result)
 
     def test_learner_stateless_reset(self) -> None:
+        """Assert STATELESS probes repeat outputs and preserve initial weights."""
         learner = self.make_learner()
         if learner.mode != ProbeMode.STATELESS:
             return
@@ -350,6 +461,7 @@ class LearnerContractTests:
         _assert_equal(self.capture_learner_weights(learner), weights)
 
     def test_learner_checkpoint(self, tmp_path: Path) -> None:
+        """Assert snapshots reproduce subsequent artifacts and weight bits."""
         learner = self.make_learner()
         self._probe(learner)
         weights = deepcopy(self.capture_learner_weights(learner))
@@ -364,6 +476,7 @@ class LearnerContractTests:
         _assert_equal(self.capture_learner_weights(learner), post_weights)
 
     def test_learner_hook_isolation(self, tmp_path: Path) -> None:
+        """Assert hooks preserve gradients, weights, losses, RNGs, and handles."""
         learner = self.make_learner()
         checkpoint = learner.snapshot(tmp_path)
         with _unchanged_rng():
@@ -385,6 +498,7 @@ class LearnerContractTests:
         _assert_plain(hooked)
 
     def test_learner_exceptional_cleanup(self) -> None:
+        """Assert failing hooks propagate exceptions and leave no handles."""
         learner = self.make_learner()
         hook = self.make_failing_hook()
         caught: Exception | None = None
@@ -402,18 +516,38 @@ class LearnerContractTests:
 
 
 class SignalContractTests:
-    """Supply a fresh signal, requested artifacts, and loop context."""
+    """Verify schema, finite outputs, and pure repeatable signal computation.
+
+    Override make_signal, make_probe_artifacts, and make_loop_context. Artifacts
+    must satisfy the signal request; comparisons detect mutations to nested inputs.
+    """
 
     def make_signal(self) -> Signal:
+        """Return a fresh signal configured to consume make_probe_artifacts output.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def make_probe_artifacts(self) -> ProbeArtifacts:
+        """Return detached valid artifacts satisfying the signal artifact request.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def make_loop_context(self) -> LoopContext:
+        """Return reproducible context suitable for the plugin under test.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def test_signal_structure(self) -> None:
+        """Assert schema, artifact request, and optional stateful flag type."""
         signal = self.make_signal()
         assert isinstance(signal, Signal)
         _assert_schema(signal)
@@ -421,6 +555,7 @@ class SignalContractTests:
         assert type(getattr(type(signal), "requires_stateful_probe", False)) is bool
 
     def test_signal_purity(self) -> None:
+        """Assert finite plain results, repeatability, and unchanged inputs."""
         signal = self.make_signal()
         artifacts, ctx = self.make_probe_artifacts(), self.make_loop_context()
         original_artifacts, original_ctx = deepcopy(artifacts), deepcopy(ctx)
@@ -445,18 +580,38 @@ class SignalContractTests:
 
 
 class OptimizerContractTests:
-    """Supply a fresh optimizer, loop context, and a valid signal result."""
+    """Verify capability declarations, ID-only directives, and state round-trips.
+
+    Override optimizer, context, and signal factories. Generated IDs are supplied
+    by the suite; the optimizer must not call a source or resolve store IDs.
+    """
 
     def make_optimizer(self) -> Optimizer:
+        """Return a fresh optimizer with isolated control state and replay-buffer IDs.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def make_loop_context(self) -> LoopContext:
+        """Return reproducible context suitable for the plugin under test.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def make_signal_result(self) -> SignalResult:
+        """Return a valid finite signal suitable for optimizer tell().
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def test_optimizer_structure(self) -> None:
+        """Assert structural conformance, capability-set types, and config_schema."""
         optimizer = self.make_optimizer()
         assert isinstance(optimizer, Optimizer)
         assert isinstance(optimizer.required_capabilities, frozenset)
@@ -488,9 +643,11 @@ class OptimizerContractTests:
         return spec, directive
 
     def test_optimizer_ask_tell(self) -> None:
+        """Assert a valid generation request and aligned ID-based update or None."""
         self._ask_tell(self.make_optimizer())
 
     def test_optimizer_state_round_trip(self) -> None:
+        """Assert restored control state reproduces the next ask/tell transition."""
         optimizer = self.make_optimizer()
         self._ask_tell(optimizer)
         state = deepcopy(optimizer.state_dict())
@@ -503,17 +660,29 @@ class OptimizerContractTests:
 
 
 class ObserverContractTests:
-    """Supply a fresh observer; the suite supplies the complete event lifecycle."""
+    """Verify observer schema and read-only lifecycle behavior.
+
+    Override make_observer with a fresh instance. The suite supplies complete events
+    with known/unknown FLOPs and checks input and Python/NumPy RNG preservation,
+    including on_run_end in finally. No plotting/tracking dependency is required.
+    """
 
     def make_observer(self) -> Observer:
+        """Return a fresh observer with isolated output resources for lifecycle checks.
+
+        Raises:
+            NotImplementedError: Override this factory/helper in the test subclass.
+        """
         raise NotImplementedError
 
     def test_observer_structure(self) -> None:
+        """Assert structural observer conformance and a Pydantic config_schema."""
         observer = self.make_observer()
         assert isinstance(observer, Observer)
         _assert_schema(observer)
 
     def test_observer_non_interference(self) -> None:
+        """Assert callbacks preserve nested inputs and Python/NumPy RNGs."""
         observer = self.make_observer()
         manifest = {"run_id": "contract", "seed": 17, "config": {"layers": [2, 3]}}
         summary = {"steps": 2, "metrics": {"loss": 0.5}}

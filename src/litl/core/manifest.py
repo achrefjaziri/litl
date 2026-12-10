@@ -18,6 +18,11 @@ if TYPE_CHECKING:
     from litl.core.config import RecipeConfig
 
 
+__all__ = [
+    "write_manifest",
+]
+
+
 def _git_state(directory: Path) -> dict[str, Any]:
     unavailable = {"available": False, "sha": None, "dirty": None, "diff": None}
     executable = shutil.which("git")
@@ -100,10 +105,27 @@ def _require_finite(value: Any) -> None:
 def write_manifest(
     run_dir: Path, recipe: RecipeConfig, *, git_dir: Path | None = None
 ) -> dict[str, Any]:
-    """Write resolved configuration, versions, git state, and entry-point metadata.
+    """Atomically write manifest.json and return the recorded provenance mapping.
 
-    Missing git or an absent working tree is represented explicitly. Other git,
-    serialization, and filesystem failures propagate to the caller.
+    Records schema version 1, resolved recipe/hash/seed, Python/litl versions, git
+    state, and sorted installed entry-point metadata without calling ep.load().
+    Unavailable git/worktrees have explicit null sha/dirty/diff. Untracked files
+    mark a tree dirty but are not included in git diff contents.
+
+    Args:
+        run_dir: Output directory, created if needed; assumes a single writer.
+        recipe: Resolved configuration, with only finite numeric values.
+        git_dir: Working tree to inspect; None uses the current directory.
+
+    Returns:
+        JSON-compatible manifest identical to the atomically replaced file.
+
+    Raises:
+        ValueError: Recipe numbers are non-finite or JSON cannot represent a value.
+        TypeError: A value is not JSON serializable.
+        subprocess.CalledProcessError: Git fails for reasons other than an absent
+            working tree or unborn HEAD.
+        OSError: Git execution or file replacement fails; .tmp files are cleaned.
     """
     from litl.core.store import _atomic_write_bytes, _json_text
 

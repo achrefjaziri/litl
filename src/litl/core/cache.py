@@ -1,7 +1,11 @@
-"""Persistent content-addressed generation/probe cache with deterministic LRU.
+"""Single-writer content-addressed cache with persistent deterministic LRU.
 
-One LoopDriver owns the writer. Entry bytes count toward the cap; the small LRU
-index does not. Logical access order is persisted without relying on wall time.
+Successful reads/writes promote entries to most-recent position; eviction removes
+least-recent entries in persisted logical order, never filesystem/wall-clock order.
+Only entry bytes count toward the cap. Generation entries contain IDs/accounting,
+never payload copies; LoopDriver verifies IDs against the checkpoint-restored
+store view. Cache contents can outlive rollbacks; immutable store shards and
+trajectory-aware keys prevent stale reuse. Concurrent writers are unsupported.
 """
 
 import hashlib
@@ -15,10 +19,21 @@ from typing import Any
 from litl.core.interfaces import HookSpec, ProbeArtifacts
 from litl.core.store import _atomic_write_bytes, _json_text, dumps_plain, loads_plain
 
+__all__ = [
+    "CachedGeneration",
+    "ContentAddressedCache",
+    "chain_trajectory_key",
+    "make_cache_key",
+]
+
 
 @dataclass(frozen=True)
 class CachedGeneration:
-    """Generation accounting and store references, never Example payloads."""
+    """Generation accounting plus store IDs, never Example payloads.
+
+    IDs refer to a particular store view; the driver must confirm they still exist
+    before reuse. FLOPs None means unknown, while 0.0 means known zero operations.
+    """
 
     example_ids: tuple[str, ...]
     generated_tokens: int = 0
@@ -35,7 +50,15 @@ def make_cache_key(
     seed: int,
     hook_specs: Sequence[HookSpec] = (),
 ) -> str:
-    """Hash semantic configuration and sorted hook identities, never factories."""
+    """Hash semantic inputs and sorted hook identities into a SHA-256 hex key.
+
+    Input hash order is significant; hook order is normalized by name/version/config
+    hash. Factories are excluded. Include every state/config detail that can alter
+    outputs and bump cache_version for changed semantics.
+
+    Raises:
+        TypeError: Configuration contains values unsupported by dumps_plain.
+    """
     content = {
         "component_type": component_type,
         "cache_version": cache_version,
@@ -58,7 +81,15 @@ def chain_trajectory_key(
     seed: int = 0,
     hook_specs: Sequence[HookSpec] = (),
 ) -> str:
-    """Bind a stateful probe to its entire preceding trajectory prefix."""
+    """Bind a transition to its full preceding stateful history.
+
+    prev_key=None starts a trajectory. Batch, config, version, seed, and hook
+    identity changes invalidate descendants. The driver also uses this function
+    for source updates, passing the source config hash as learner_config_hash.
+
+    Returns:
+        SHA-256 hex key suitable for the next transition's prev_key.
+    """
     return make_cache_key(
         component_type="trajectory",
         cache_version=cache_version,
@@ -73,9 +104,22 @@ def chain_trajectory_key(
 
 
 class ContentAddressedCache:
-    """Atomic entries with an ordered, shared index for both artifact kinds."""
+    """Atomic generation/probe entries sharing a persisted LRU index.
+
+    Assumes one writer. Successful gets and puts promote recency; misses and
+    nondeterministic bypasses do not. Entry bytes alone count toward max_cache_gb
+    (in units of 1024**3 bytes). Oversized entries are not stored. Corrupt entries
+    fail loudly instead of silently turning into misses.
+    """
 
     def __init__(self, root_dir: Path, *, max_cache_gb: float = 10.0) -> None:
+        """Create/open a cache and evict oldest entries to the configured byte cap.
+
+        Raises:
+            ValueError: The cap is nonpositive/non-finite or index sizes/schema are
+            invalid.
+            FileNotFoundError: An indexed entry is absent.
+        """
         if not math.isfinite(max_cache_gb) or max_cache_gb <= 0:
             raise ValueError("max_cache_gb must be finite and greater than zero")
         # Multiply as integers to avoid overflow for very large finite limits.
@@ -116,14 +160,26 @@ class ContentAddressedCache:
             self._evict_to_limit()
 
     def total_bytes(self) -> int:
+        """Return entry bytes, excluding the LRU index and temporary files."""
         return sum(self._entries.values())
 
     def entry_count(self) -> int:
+        """Return the number of indexed generation and probe entries."""
         return len(self._entries)
 
     def get_generation(
         self, key: str, *, is_deterministic: bool = True
     ) -> CachedGeneration | None:
+        """Read and promote an ID-only generation entry.
+
+        Returns:
+            Cached accounting, or None on a miss or is_deterministic=False.
+
+        Raises:
+            TypeError: A key is not a string or decoded fields are incompatible.
+            ValueError: Persisted entry data is malformed.
+            OSError: Entry/index I/O fails.
+        """
         if not is_deterministic:
             return None
         value = self._get("generation", key)
@@ -132,12 +188,32 @@ class ContentAddressedCache:
     def put_generation(
         self, key: str, value: CachedGeneration, *, is_deterministic: bool = True
     ) -> None:
+        """Write ID-only accounting and promote it; bypass nondeterministic sources.
+
+        Entries larger than the cap are not stored. Eviction uses logical LRU order;
+        no Example payload may be duplicated in this cache.
+
+        Raises:
+            TypeError: The key/value type or a nested codec value is unsupported.
+            OSError: Entry/index I/O fails; temporary files are cleaned.
+        """
         if is_deterministic:
             self._put("generation", key, value)
 
     def get_probe(
         self, key: str, *, is_deterministic: bool = True
     ) -> ProbeArtifacts | None:
+        """Read and promote detached probe artifacts.
+
+        Returns:
+            Artifacts, or None on a miss or is_deterministic=False. A hit cannot
+            substitute for a STATEFUL learner's weight transition.
+
+        Raises:
+            TypeError: A key is not a string or decoded fields are incompatible.
+            ValueError: Persisted entry data is malformed.
+            OSError: Entry/index I/O fails.
+        """
         if not is_deterministic:
             return None
         value = self._get("probe", key)
@@ -146,6 +222,14 @@ class ContentAddressedCache:
     def put_probe(
         self, key: str, value: ProbeArtifacts, *, is_deterministic: bool = True
     ) -> None:
+        """Write detached artifacts and promote them, unless nondeterministic.
+
+        Entries larger than the cap are not stored. Unknown FLOPs remain None.
+
+        Raises:
+            TypeError: The key/value type or a nested codec value is unsupported.
+            OSError: Entry/index I/O fails; temporary files are cleaned.
+        """
         if is_deterministic:
             self._put("probe", key, value)
 

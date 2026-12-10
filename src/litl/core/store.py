@@ -1,8 +1,10 @@
-"""Atomic Parquet example storage and a strict, shared plain-value JSON codec.
+"""Single-writer Parquet storage and a strict plain-value JSON codec.
 
-Stores have one writer, owned by LoopDriver. Immutable shards may outlive the
-current index so older checkpoints remain restorable. The index is authoritative;
-reopening never resurrects rows from a discarded checkpoint future.
+LoopDriver owns store reads/writes. Immutable shards survive checkpoint index
+rollbacks; the index is authoritative, so reopening never resurrects discarded
+future rows. Cache generations contain IDs/accounting only, never payload copies.
+This store does not lock concurrent writers or garbage-collect old shards.
+Underscored atomic/codec helpers are internal shared implementation details.
 """
 
 import base64
@@ -21,6 +23,12 @@ from uuid import uuid4
 import numpy as np
 
 from litl.core.interfaces import Example, Provenance, SamplingParams
+
+__all__ = [
+    "ExampleStore",
+    "dumps_plain",
+    "loads_plain",
+]
 
 
 def _dtype_state(dtype: np.dtype[Any]) -> dict[str, Any]:
@@ -195,17 +203,37 @@ def _json_text(value: Any) -> str:
 
 
 def dumps_plain(value: Any, *, canonical: bool = False) -> str:
-    """Encode supported values without coercion or arbitrary object serialization.
+    """Encode detached values as tagged JSON without coercion or pickle.
 
-    Dicts are tagged too, so user keys can never collide with codec tags.
-    Canonical mode sorts mapping keys recursively for content-addressed hashing.
-    Enum classes must remain importable when reading trusted local artifacts.
+    Preserves Python float/complex bits and NumPy scalar/array dtype, shape, and
+    raw bytes, including non-finite bit patterns. Supports plain containers,
+    Path, bytes, and importable named Enum members. Convert Pydantic models first.
+    User dictionaries are tagged so user keys cannot collide with codec tags.
+
+    Args:
+        value: Supported plain value; framework objects are forbidden.
+        canonical: Sort mapping keys recursively for stable content hashing.
+
+    Returns:
+        Strict JSON text, with numeric bits encoded rather than JSON NaN literals.
+
+    Raises:
+        TypeError: An object type, NumPy object dtype, or Enum is unsupported.
     """
     return _json_text(_encode_plain(value, canonical=canonical))
 
 
 def loads_plain(data: str) -> Any:
-    """Decode an artifact written by dumps_plain; malformed data fails loudly."""
+    """Decode trusted local JSON produced by dumps_plain without losing bits.
+
+    Enum references import their defining modules, so this is not an untrusted
+    input format. Unsupported or corrupt records fail rather than being coerced.
+
+    Raises:
+        ValueError: JSON, tags, shapes, or encoded byte lengths are invalid.
+        TypeError: A dtype contains objects or an Enum reference is not an Enum.
+        ImportError: A stored Enum's module is unavailable.
+    """
     return _decode_plain(json.loads(data))
 
 
@@ -228,9 +256,21 @@ def _atomic_write_bytes(destination: Path, data: bytes) -> None:
 
 
 class ExampleStore:
-    """Immutable Parquet shards and an atomically persisted ID-to-row index."""
+    """Single-writer immutable shards with an atomic ID-to-row index.
+
+    LoopDriver alone resolves IDs and persists batches. Restoring an index changes
+    the visible view without rewriting/deleting shards, preserving older checkpoint
+    references. Payloads live here; generation caches retain only IDs/accounting.
+    File/index failures propagate; concurrent writers are unsupported.
+    """
 
     def __init__(self, root_dir: Path) -> None:
+        """Create/open root_dir and validate the persisted index if present.
+
+        Raises:
+            ValueError: The index schema or a shard location is invalid.
+            FileNotFoundError: An indexed shard is absent.
+        """
         self.root_dir = Path(root_dir)
         self.root_dir.mkdir(parents=True, exist_ok=True)
         self._index_path = self.root_dir / "index.json"
@@ -239,12 +279,24 @@ class ExampleStore:
             self._index = self._validate_state(json.loads(self._index_path.read_text()))
 
     def __len__(self) -> int:
+        """Return the number of IDs visible in the current index view."""
         return len(self._index)
 
     def has_id(self, example_id: str) -> bool:
+        """Check the current index only, without reading payloads or orphaned shards."""
         return example_id in self._index
 
     def put_batch(self, examples: Sequence[Example]) -> tuple[str, ...]:
+        """Persist a batch atomically and return IDs in input order.
+
+        An empty batch is a no-op. Each successful write creates an immutable shard;
+        a failed index commit removes its new shard. Existing payloads are not copied.
+
+        Raises:
+            TypeError: An ID is not a string or a payload is unsupported by the codec.
+            ValueError: IDs repeat within the batch or already exist in the view.
+            OSError: Shard/index I/O fails; the failure is not suppressed.
+        """
         if not examples:
             return ()
         ids = tuple(example.id for example in examples)
@@ -292,6 +344,16 @@ class ExampleStore:
         return ids
 
     def get_by_ids(self, ids: Sequence[str]) -> tuple[Example, ...]:
+        """Read examples in requested order, preserving repeated IDs.
+
+        LoopDriver owns this lookup; plugins receive resolved examples or plain IDs.
+        An empty request returns an empty tuple.
+
+        Raises:
+            KeyError: Any requested ID is missing from the current view.
+            ValueError: An indexed row's ID or encoded contents are inconsistent.
+            OSError: A referenced shard cannot be read.
+        """
         missing = sorted(set(ids) - self._index.keys())
         if missing:
             raise KeyError(f"Missing example IDs: {missing!r}")
@@ -315,10 +377,23 @@ class ExampleStore:
         return tuple(result)
 
     def state_dict(self) -> dict[str, Any]:
-        """Return an independent JSON-compatible checkpoint of the current view."""
+        """Return an independent JSON-safe index checkpoint, without payload copies.
+
+        The referenced immutable shards must remain available for restoration.
+        """
         return self._index_state(self._index)
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Atomically replace the visible index without modifying immutable shards.
+
+        Discarded future shards remain on disk but are invisible; reopening uses only
+        the restored index. Validation completes before the view is changed.
+
+        Raises:
+            ValueError: The state schema or a shard location is invalid.
+            FileNotFoundError: A referenced shard is absent.
+            OSError: Persisting the restored index fails.
+        """
         index = self._validate_state(state)
         self._persist_index(index)
         self._index = index
