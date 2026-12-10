@@ -4,8 +4,10 @@ Only verified work is complete. Step 0 was verified with `uv sync --all-groups &
 
 - [x] Step 0 — Repository scaffold, control docs, guardrails, and typing overrides (verified).
   - Reverified with Ruff `E/F/I/UP/B`, strict pytest markers, generated-ID handoff, and nullable FLOPs documentation.
-  - Next session: Step 1, Pass A — tests first.
-- [ ] Step 1 — Errors, typed interfaces, and observer events.
+- [x] Step 1 — Errors, typed interfaces, and observer events (verified).
+  - `make check` passed: Ruff lint/format, strict mypy, and 90 tests; all 89 unchanged Pass A tests also passed separately.
+  - Amendment verified: StrEnum, ClassVar plugin metadata, generation/update accounting, probe controls and accounting, source checkpoints, paired-length validation, and step telemetry; `make check` passed (Ruff lint/format, strict mypy, 134 tests).
+  - Polish verified: modality-agnostic `Example.payload` with text/chat/time-series coverage, preserved generated-token accounting, recipe-error inheritance, and pinned plugin lifecycle methods; `make check` passed (Ruff lint/format, strict mypy, 141 tests).
 - [ ] Step 2 — Entry-point plugin registry.
 - [ ] Step 3 — Declarative config and load-time validation.
 - [ ] Step 4 — Exported plugin contract suite.
