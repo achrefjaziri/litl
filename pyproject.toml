@@ -1,0 +1,70 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "litl"
+version = "0.1.0"
+description = "Learner-in-the-loop synthetic data and benchmarking framework"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2",
+    "pyyaml",
+    "pyarrow",
+    "numpy",
+]
+
+[project.optional-dependencies]
+torch = []
+vllm = []
+trl = []
+distilabel = []
+datadreamer = []
+eval = []
+trackio = []
+wandb = []
+viz = []
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-randomly",
+    "pytest-cov",
+    "ruff",
+    "mypy",
+    "types-PyYAML",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/litl"]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+
+[[tool.mypy.overrides]]
+module = [
+    "transformers.*",
+    "datasets.*",
+    "trl.*",
+    "vllm.*",
+    "distilabel.*",
+    "datadreamer.*",
+    "lm_eval.*",
+    "trackio.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"
+markers = [
+    "integration: tests requiring live optional backends",
+    "gpu: tests requiring CUDA GPUs",
+]

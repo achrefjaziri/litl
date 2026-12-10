@@ -1,0 +1,64 @@
+# litl — Locked Design
+
+## 1. Locked Architecture and Core Invariants
+
+`litl` is a learner-in-the-loop synthetic-data framework and hotswap benchmarking harness. It sits above open-loop generation tools (`vLLM`, `HuggingFace`, `distilabel`, `DataDreamer`) and RL/training libraries (`TRL`, `PyTorch FSDP2`) without replacing them.
+
+### Core Slots and Ownership
+
+A declarative YAML **Recipe** composes six primary slots (`Source`, `Learner`, `Signal`, `Optimizer`, `Trainer`, `Evaluator`), plus a shared `RLEnvironment` protocol and read-only `Observer` plugins.
+
+* **Loop ownership:** `LoopDriver` is the sole owner of `Source`, `Learner`, `ExampleStore`, `ContentAddressedCache`, `ComputeBudgetTracker`, and `Observer`s.
+1. `spec = optimizer.ask(ctx)`
+2. Driver resolves `spec.eval_example_ids` via `ExampleStore`
+3. `batch = source.generate(...)` → persisted via `generated_ids: tuple[str, ...] = store.put_batch(batch)`
+4. `artifacts = learner.probe(batch, eval_batches=..., request=signal.artifact_request())`
+5. `sig = signal.compute(artifacts, ctx)`
+6. `directive = optimizer.tell(spec, generated_ids, sig)`
+7. If `directive` is not `None`, driver resolves `directive.example_ids` via `ExampleStore` into `WeightUpdate(examples, advantages, metadata)` and calls `source.update_weights(update)`.
+
+
+* **Tensor-free boundaries:** No raw framework tensors cross slot boundaries. `Example`, `UpdateDirective`, `WeightUpdate`, `SignalResult`, `StepEvent`, and `EvalEvent` contain only plain Python/NumPy/Pydantic types.
+* **Capability sets (no linear ranking):** `Source` declares `capabilities: ClassVar[frozenset[Capability]]` from `{FILTERABLE, CONDITIONABLE, TRAINABLE}`. `Optimizer` declares `required_capabilities`. Load-time validation checks subset compatibility (`required_capabilities ⊆ capabilities`), raising `CapabilityMismatchError` on failure.
+* **Protocol purity:** No class-level default attributes on `typing.Protocol` definitions so structurally matched third-party plugins never break. Optional flags (`is_deterministic`, `cache_version`, `requires_stateful_probe`) are read via `getattr(cls, ..., default)`.
+* **Explicit probe timing:** `ProbeArtifacts` carries `pre_eval_losses: dict[str, float]`, `post_eval_losses: dict[str, float]`, and `train_loss_curve: tuple[float, ...]` so stateful loss-drop rewards (EpiGen) and scaling-law curves (EpiSelect) are first-class.
+* **Unbiased policy gradients:** `Example.provenance` records `SamplingParams(temperature, top_p, top_k)`. `HFSource.update_weights()` recomputes sequence log-probs under the exact recorded `temperature` and rejects truncated sampling (`top_p` below `1.0` or `top_k` above `0`) loudly.
+* **Gradient-safe `HookSpec` isolation:** Custom research hooks (e.g., spectral geometry, Hutchinson traces) are declared as `HookSpec(name, version, config_hash, factory)` so cache keys hash `(name, version, config_hash)`. Hooks are strictly read-only, receive an isolated `torch.Generator` RNG stream, must use `torch.autograd.grad(..., create_graph=True)` (never `.backward()`), use `retain_graph=True` only when needed for subsequent derivative computation, explicitly detach results and free all hook-owned graph references and probe tensors before `probe()` exits (including exceptional exits), remove all handles in `finally`, and preserve parameter `.grad` tensors and post-step weights bit-identically on CPU (and within numerical tolerance on GPU).
+* **Unified trainer input:** `Trainer.train(target: DatasetRef | RLEnvironment, output_dir: Path)` supports both dataset-based pretraining/SFT and environment-based RL fine-tuning.
+* **Verified upstream defaults:** Before the implementation prompt for each of Steps 10 and 14, extract and paste exact defaults from a pinned `eysu35/EpiGen` checkout’s configs, including commit, config paths, keys, values, and resolved overrides. Never code hyperparameters from memory; explicitly resolve missing upstream settings before implementation.
+* **Budget normalization:** `ComputeBudgetTracker` tracks per-slot estimated FLOPs (`2 * N * D` forward/generation, `6 * N * D` training), learner steps, generated tokens, and wall-clock seconds separately. FLOPs fields on `ComputeBudgetTracker`, `StepEvent` (`source_gen_flops`, `source_train_flops`, `learner_flops`), and `EvalEvent` (`cumulative_flops`) are typed `float | None`. Propagate `None` to totals whenever any slot has unknown FLOPs; never coerce unknown FLOPs to `0.0`. Raise `RecipeValidationError` loudly if `max_total_flops` is configured while any slot reports unknown FLOPs.
+* **Telemetry & run directory schema:** Core ships zero plotting or external tracking dependencies. Every run emits `StepEvent` and `EvalEvent` to registered read-only `Observer`s. Built-in `JsonlObserver` writes a stable run layout:
+```text
+runs/<run_id>/
+├── manifest.json       # Resolved config, canonical hash, git SHA/diff, versions, seed
+├── events.jsonl        # Schema-versioned StepEvent & EvalEvent stream
+├── samples.parquet     # Periodic snapshots of generated Examples + scores
+└── checkpoints/        # Atomic step_XXXXXX directories
+
+```
+
+
+`SignalResult.diagnostics` accepts `dict[str, float | list[float]]` so external plugins can persist 1D spectra or layer norms automatically.
+
+### Explicit Non-Goals (Deferred to v1.1 / v2)
+
+* Full paper Table 1 reproductions across many seeds (replaced by short-horizon 4-GPU validation runs; full-scale configs ship in `recipes/full_scale/` for cluster users).
+* Montessori-Instruct (DPO + local influence), `RayExecutor`, `DataEnvGym` full suite (v1.1).
+* Post-training a tool-using LLM to author and execute `DataDreamer`/`distilabel` DAGs (v2).
+
+---
+
+## 2. Final Test Datasets and 4-GPU Validation Budget
+
+Total v1 GPU compute stays under roughly one day on a 4-GPU node while validating every paradigm and adapter.
+
+| Track | Purpose | Training / Seed Data | Evaluation & Validation Bar |
+| --- | --- | --- | --- |
+| **Track A: Trainable + Stateful (EpiGen)** | Early M2.5 gate proving `TRAINABLE` + `STATEFUL` loop health | Self-generated streams from pretrained GPT-2 124M ($H=500\text{–}1000$ steps, $32 \times 512$ tokens/step) | Held-out perplexity on a fixed 1M-token slice of **FineWeb**; First match upstream `eysu35/EpiGen` rewards, buffer losses, and generator loss for N=20–50 steps with identical config, initial weights, and seed, within declared tolerance; then a short 4-GPU soak verifies flat memory, finite reward variance, and trajectory-equivalent resume. Held-out perplexity is diagnostic, with no short-seed baseline-win gate |
+| **Track B: Domain Selection (EpiSelect)** | Prove `CONDITIONABLE` scaling-law reweighting and probe-to-scale transfer | 3–5 balanced open-licensed domains from **Common Pile** (arXiv, GitHub, Wikipedia, Scientific, Web) at ~50M tokens, 124M probe → 350M transfer | Held-out perplexity on fixed 1M-token slices of **FineWeb** and **OpenWebText**; end-to-end 124M → 350M execution and directional sanity: shifts weight mass off flat/noisy domains; report uniform-mixing comparisons without requiring a short-seed win |
+| **Track C: Open-Loop vs. Closed-Loop Matrix** | Prove `distilabel` and `DataDreamer` adapters and `litl bench` FLOPs comparison | Seed prompts from **GSM8K `train`** or **ARC-Challenge `train`** generating 1k–2k synthetic examples for a 0.5B–1.5B SFT student, using a local open-weight teacher with known parameter count | Official held-out **GSM8K `test`** (exact match) or **ARC-Challenge `test`** (accuracy); complete end-to-end execution and FLOPs-normalized `bench_summary.md`, without a short-seed baseline-win requirement |
+| **Track D: CI CPU Smoke** | Fast deterministic CI verification (under 30 seconds, zero network) | Committed 200-row synthetic Parquet fixture (`tests/fixtures/smoke_corpus.parquet`) + 2-layer GPT-2 (~1M params) | Finite loss drop, bit-exact CPU resume, all plugin contract invariants |
+
+**Track C teacher constraint:** Use a local open-weight teacher with a known parameter count `N` and measured generated tokens `D`, so generation FLOPs are `2 * N * D`. Record model identity, revision, and parameter count. Closed API models, if included as supplementary comparisons, must record `flops=None` and must never be plotted on the FLOPs axis; do not treat unknown FLOPs as zero or fabricate a FLOPs-normalized total. Report their quality and wall time separately.
+
+**Leakage invariant:** Held-out perplexity streams start at an explicit `eval_offset`, and startup asserts `eval_offset` is at least `real_train_tokens`. Track C forbids test splits as seeds.

@@ -1,0 +1,31 @@
+# litl — Progress
+
+Only verified work is complete. Step 0 was verified with `uv sync --all-groups && make check` (Ruff lint/format, strict mypy, and pytest all passed). Later GPU gates require their recorded evidence; scaffold checks do not satisfy them.
+
+- [x] Step 0 — Repository scaffold, control docs, guardrails, and typing overrides (verified).
+  - Reverified with Ruff `E/F/I/UP/B`, strict pytest markers, generated-ID handoff, and nullable FLOPs documentation.
+  - Next session: Step 1, Pass A — tests first.
+- [ ] Step 1 — Errors, typed interfaces, and observer events.
+- [ ] Step 2 — Entry-point plugin registry.
+- [ ] Step 3 — Declarative config and load-time validation.
+- [ ] Step 4 — Exported plugin contract suite.
+- [ ] Step 5 — ExampleStore and content-addressed cache.
+- [ ] Step 6 — Compute budget, JsonlObserver, loop driver, and atomic checkpoints.
+- [ ] Step 7 — LocalExecutor, reproducibility manifest, and CLI smoke.
+- [ ] Step 8 — HFSource and unbiased log-probability recomputation.
+- [ ] Step 9 — HFLearner and second-order hook isolation with explicit graph cleanup.
+- [ ] Step 10 — EpiplexitySignal and ReinforceOptimizer; mandatory upstream-default verification first.
+- [ ] Step 11 — EpiGen CPU smoke and bit-exact resume.
+- [ ] Step 12 — M2.5: 20–50-step upstream fidelity comparison, then 4-GPU health soak.
+- [ ] Step 13 — MixtureSource and UCBBanditOptimizer.
+- [ ] Step 14 — EpiSelectOptimizer; mandatory upstream-default verification first.
+- [ ] Step 15a — VLLMSource adapter.
+- [ ] Step 15b — DistilabelSource adapter; verify installed signature first.
+- [ ] Step 15c — DataDreamerSource adapter; verify installed signature first.
+- [ ] Step 16 — Multi-seed benchmark matrix runner.
+- [ ] Step 17 — Transfer diagnostics and recipe export.
+- [ ] Step 18a — TRLTrainer, LMEvalEvaluator, and scale CLI.
+- [ ] Step 18b — FSDPTrainer GPU integration.
+- [ ] Step 19 — Tracks B/C execution and directional sanity; local open-weight teacher and FLOPs accounting.
+- [ ] Step 20 — External geometric-proxy plugin proof and documentation.
+- [ ] Step 21 — Post-v1 tracking observers and automatic reports.
