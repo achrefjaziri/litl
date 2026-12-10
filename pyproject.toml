@@ -14,6 +14,9 @@ dependencies = [
     "numpy",
 ]
 
+[project.scripts]
+litl = "litl.cli:main"
+
 [project.optional-dependencies]
 torch = []
 vllm = []

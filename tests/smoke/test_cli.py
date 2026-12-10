@@ -1,0 +1,990 @@
+"""Step 7 Pass A: fixture, executor, manifest, and CLI acceptance contracts.
+
+Target modules are imported inside tests. CLI errors from LitlError and
+FileNotFoundError must print to stderr and return 1; argparse syntax errors use
+SystemExit(2), and help exits 0. No production Step 7 code is supplied here.
+"""
+
+from __future__ import annotations
+
+import ast
+import importlib
+import inspect
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from collections import Counter
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future
+from copy import deepcopy
+from dataclasses import dataclass
+from importlib import metadata
+from pathlib import Path
+from typing import Any, ClassVar
+
+import pytest
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+
+from litl.core.config import RecipeConfig
+from litl.core.interfaces import (
+    ArtifactRequest,
+    Capability,
+    CheckpointRef,
+    EvalEvent,
+    Example,
+    GenerationResult,
+    GenerationSpec,
+    LoopContext,
+    ProbeArtifacts,
+    ProbeMode,
+    Provenance,
+    SignalResult,
+    StepEvent,
+    UpdateDirective,
+)
+from litl.core.registry import PluginRegistry, SlotKind
+from litl.core.store import ExampleStore, loads_plain
+
+ROOT = Path(__file__).resolve().parents[2]
+CORPUS = ROOT / "tests" / "fixtures" / "smoke_corpus.parquet"
+DOMAINS = ("math", "code", "science", "general")
+
+
+def _expected_rows() -> list[dict[str, Any]]:
+    rows = []
+    for index in range(200):
+        domain = DOMAINS[index % 4]
+        text = {
+            "math": f"Math example {index}: {index} plus 3 equals {index + 3}.",
+            "code": f"Code example {index}: value = {index}; result = value + 1.",
+            "science": (
+                f"Science example {index}: water freezes at zero degrees Celsius."
+            ),
+            "general": (
+                f"General example {index}: careful practice builds useful skills."
+            ),
+        }[domain]
+        rows.append(
+            {
+                "id": f"doc-{index:03d}",
+                "domain": domain,
+                "text": text,
+                "token_count": len(text.split()),
+            }
+        )
+    return rows
+
+
+def test_committed_smoke_corpus_schema_balance_and_exact_content() -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    assert CORPUS.is_file()
+    table = pq.read_table(CORPUS)
+    columns: list[tuple[str, pa.DataType]] = [
+        ("id", pa.string()),
+        ("domain", pa.string()),
+        ("text", pa.string()),
+        ("token_count", pa.int64()),
+    ]
+    assert table.schema == pa.schema(columns)
+    assert table.num_rows == 200
+    rows = table.to_pylist()
+    assert rows == _expected_rows()
+    assert len({row["id"] for row in rows}) == 200
+    assert [row["id"] for row in rows] == [f"doc-{i:03d}" for i in range(200)]
+    assert Counter(row["domain"] for row in rows) == dict.fromkeys(DOMAINS, 50)
+    assert all(row["text"].strip() and row["text"].encode("utf-8") for row in rows)
+    assert all(
+        type(row["token_count"]) is int and row["token_count"] > 0 for row in rows
+    )
+    assert pq.read_table(CORPUS).to_pylist() == rows
+
+
+def test_executor_protocol_has_no_defaults_and_matches_duck_types() -> None:
+    module = importlib.import_module("litl.core.executor")
+    executor = module.LocalExecutor()
+    assert isinstance(executor, module.Executor)
+    tree = ast.parse(inspect.getsource(module))
+    protocol = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "Executor"
+    )
+    assert not any(
+        isinstance(node, ast.Assign)
+        or (isinstance(node, ast.AnnAssign) and node.value is not None)
+        for node in protocol.body
+    )
+    assert {
+        node.name for node in protocol.body if isinstance(node, ast.FunctionDef)
+    } >= {"submit", "map", "barrier"}
+
+    class DuckExecutor:
+        def submit(
+            self, fn: Callable[..., Any], *args: Any, **kwargs: Any
+        ) -> Future[Any]:
+            result: Future[Any] = Future()
+            result.set_result(fn(*args, **kwargs))
+            return result
+
+        def map(self, fn: Callable[[Any], Any], items: Sequence[Any]) -> list[Any]:
+            return [fn(item) for item in items]
+
+        def barrier(self) -> None:
+            pass
+
+    assert isinstance(DuckExecutor(), module.Executor)
+
+
+def test_executor_submit_runs_synchronously_in_caller_and_returns_future() -> None:
+    module = importlib.import_module("litl.core.executor")
+    calls: list[tuple[int, int]] = []
+
+    def work(value: int, *, offset: int) -> int:
+        calls.append((os.getpid(), threading.get_ident()))
+        return value + offset
+
+    executor = module.LocalExecutor()
+    executor.barrier()
+    future = executor.submit(work, 7, offset=3)
+    assert isinstance(future, Future) and future.done()
+    assert calls == [(os.getpid(), threading.get_ident())]
+    assert future.result(timeout=0) == 10
+    assert future.exception() is None
+    assert executor.barrier() is None
+
+
+def test_executor_submit_captures_exception_until_result() -> None:
+    module = importlib.import_module("litl.core.executor")
+    error = ValueError("submit failure")
+
+    def fail() -> None:
+        raise error
+
+    future = module.LocalExecutor().submit(fail)
+    assert isinstance(future, Future) and future.done()
+    assert future.exception() is error
+    with pytest.raises(ValueError, match="submit failure") as caught:
+        future.result()
+    assert caught.value is error
+
+
+def test_executor_map_preserves_order_and_handles_empty_iterable() -> None:
+    module = importlib.import_module("litl.core.executor")
+    seen: list[int] = []
+
+    def work(value: int) -> str:
+        seen.append(value)
+        return f"value-{value}"
+
+    executor = module.LocalExecutor()
+    result = executor.map(work, iter([3, 1, 4]))
+    assert type(result) is list
+    assert result == ["value-3", "value-1", "value-4"]
+    assert seen == [3, 1, 4]
+    assert executor.map(work, []) == []
+
+
+def test_executor_map_propagates_failure_loudly() -> None:
+    module = importlib.import_module("litl.core.executor")
+    error = RuntimeError("map failure")
+    seen: list[int] = []
+
+    def work(value: int) -> int:
+        seen.append(value)
+        if value == 2:
+            raise error
+        return value
+
+    with pytest.raises(RuntimeError, match="map failure") as caught:
+        module.LocalExecutor().map(work, [1, 2, 3])
+    assert caught.value is error
+    assert seen == [1, 2]
+
+
+def _recipe_data(*, observers: bool = False) -> dict[str, Any]:
+    return {
+        "name": "cli-smoke",
+        "loop": {
+            "batch_size": 2,
+            "probe_steps": 2,
+            "seed": 7,
+            "checkpoint_every": 2,
+            "sample_log_every": 2,
+        },
+        "budget": {"max_steps": 5},
+        "source": {"type": "corpus", "params": {"corpus": str(CORPUS)}},
+        "learner": {"type": "stateful", "params": {"settings": {"delta": 0.125}}},
+        "signal": {"type": "gain", "params": {"scale": 2.0}},
+        "optimizer": {"type": "sequential", "params": {"batch_size": 2}},
+        "observers": [
+            {
+                "type": "record",
+                "params": {"label": label, "options": {"prefix": label + ":"}},
+            }
+            for label in ("first", "second")
+        ]
+        if observers
+        else [],
+    }
+
+
+def _empty_entry_points(monkeypatch: pytest.MonkeyPatch) -> None:
+    def entry_points(**params: str) -> metadata.EntryPoints:
+        return metadata.EntryPoints(())
+
+    monkeypatch.setattr(metadata, "entry_points", entry_points)
+
+
+def _watch_manifest_replace(
+    monkeypatch: pytest.MonkeyPatch, *, error: OSError | None = None
+) -> list[tuple[Path, Path]]:
+    original = os.replace
+    replacements: list[tuple[Path, Path]] = []
+
+    def replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        source, destination = Path(src), Path(dst)
+        if destination.name == "manifest.json":
+            assert source.is_file() and source.name.endswith(".tmp")
+            assert source.parent == destination.parent
+            assert json.loads(source.read_text())["schema_version"] == 1
+            replacements.append((source, destination))
+            if error is not None:
+                raise error
+        original(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace)
+    for name in ("litl.core.manifest", "litl.core.store"):
+        module = sys.modules.get(name)
+        if module is not None:
+            for attribute, value in tuple(vars(module).items()):
+                if value is original:
+                    monkeypatch.setattr(module, attribute, replace)
+    return replacements
+
+
+def _git(directory: Path, *args: str) -> str:
+    result = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(directory),
+            "-c",
+            "user.name=Smoke Test",
+            "-c",
+            "user.email=smoke@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            *args,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    return result.stdout.strip()
+
+
+def _strict_json(path: Path) -> dict[str, Any]:
+    def reject(value: str) -> Any:
+        raise AssertionError(f"Invalid JSON constant: {value}")
+
+    value: dict[str, Any] = json.loads(path.read_text(), parse_constant=reject)
+    return value
+
+
+@pytest.mark.parametrize("git_state", ["clean", "dirty", "non-git"])
+def test_manifest_atomic_schema_and_real_git_states(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git_state: str
+) -> None:
+    module = importlib.import_module("litl.core.manifest")
+    _empty_entry_points(monkeypatch)
+    git_dir = tmp_path / "repository"
+    git_dir.mkdir()
+    sha = None
+    if git_state != "non-git":
+        _git(git_dir, "init", "--quiet")
+        (git_dir / "tracked.txt").write_text("original text\n")
+        _git(git_dir, "add", "tracked.txt")
+        _git(git_dir, "commit", "--quiet", "-m", "fixture")
+        sha = _git(git_dir, "rev-parse", "HEAD")
+        if git_state == "dirty":
+            (git_dir / "tracked.txt").write_text("modified reproducibility text\n")
+    recipe = RecipeConfig.model_validate(_recipe_data())
+    run_dir = tmp_path / "output" / "run"
+    replacements = _watch_manifest_replace(monkeypatch)
+    manifest = module.write_manifest(run_dir, recipe, git_dir=git_dir)
+    assert type(manifest) is dict
+    assert _strict_json(run_dir / "manifest.json") == manifest
+    assert {
+        "schema_version",
+        "recipe",
+        "canonical_hash",
+        "seed",
+        "python_version",
+        "litl_version",
+        "git",
+        "plugins",
+    } <= manifest.keys()
+    assert manifest["schema_version"] == 1
+    assert manifest["recipe"] == recipe.model_dump(mode="json")
+    assert manifest["canonical_hash"] == recipe.canonical_hash()
+    assert manifest["seed"] == recipe.loop.seed
+    for field in ("python_version", "litl_version"):
+        assert isinstance(manifest[field], str) and manifest[field]
+    assert manifest["plugins"] == {kind.value: [] for kind in SlotKind}
+    git = manifest["git"]
+    if git_state == "non-git":
+        assert git == {"available": False, "sha": None, "dirty": None, "diff": None}
+    else:
+        assert git["available"] is True
+        assert git["sha"] == sha and re.fullmatch(r"[0-9a-f]{40}", git["sha"])
+        assert git["dirty"] is (git_state == "dirty")
+        if git_state == "dirty":
+            assert "modified reproducibility text" in git["diff"]
+        else:
+            assert git["diff"] in (None, "")
+    assert len(replacements) == 1
+    assert replacements[0][1] == run_dir / "manifest.json"
+    assert not list(run_dir.rglob("*.tmp"))
+
+
+@dataclass(frozen=True)
+class DistributionInfo:
+    name: str = "smoke-plugins"
+    version: str = "1.2.3"
+
+    @property
+    def metadata(self) -> dict[str, str]:
+        return {"Name": self.name, "Version": self.version}
+
+
+@dataclass(frozen=True)
+class UnloadedEntryPoint:
+    name: str
+    value: str
+    group: str
+    dist: DistributionInfo | None
+
+    def load(self) -> Any:
+        raise AssertionError("Manifest discovery must never load a plugin")
+
+
+class EntryPoints(list[UnloadedEntryPoint]):
+    def select(self, **params: str) -> EntryPoints:
+        return EntryPoints(
+            ep
+            for ep in self
+            if all(getattr(ep, key) == value for key, value in params.items())
+        )
+
+
+def test_manifest_sorts_plugin_metadata_without_loading_plugins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = importlib.import_module("litl.core.manifest")
+    entries = EntryPoints(
+        UnloadedEntryPoint(
+            name,
+            f"smoke.{kind.value}:{name}",
+            kind.entrypoint_group,
+            DistributionInfo() if name == "alpha" else None,
+        )
+        for kind in reversed(tuple(SlotKind))
+        for name in ("zeta", "alpha")
+    )
+    entries.append(
+        UnloadedEntryPoint("unrelated", "unrelated:Plugin", "other.plugins", None)
+    )
+    queried: list[dict[str, str]] = []
+
+    def entry_points(**params: str) -> EntryPoints:
+        queried.append(params)
+        return entries.select(**params)
+
+    monkeypatch.setattr(metadata, "entry_points", entry_points)
+    manifest = module.write_manifest(
+        tmp_path / "run", RecipeConfig.model_validate(_recipe_data()), git_dir=tmp_path
+    )
+    assert queried
+    assert set(manifest["plugins"]) == {kind.value for kind in SlotKind}
+    for kind in SlotKind:
+        assert manifest["plugins"][kind.value] == [
+            {
+                "name": "alpha",
+                "value": f"smoke.{kind.value}:alpha",
+                "package": "smoke-plugins",
+                "version": "1.2.3",
+            },
+            {
+                "name": "zeta",
+                "value": f"smoke.{kind.value}:zeta",
+                "package": None,
+                "version": None,
+            },
+        ]
+
+
+def test_manifest_rejects_nan_and_preserves_previous_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = importlib.import_module("litl.core.manifest")
+    _empty_entry_points(monkeypatch)
+    data = _recipe_data()
+    module.write_manifest(tmp_path, RecipeConfig.model_validate(data), git_dir=tmp_path)
+    before = (tmp_path / "manifest.json").read_bytes()
+    data["source"]["params"]["bad"] = float("nan")
+    with pytest.raises(ValueError):
+        module.write_manifest(
+            tmp_path, RecipeConfig.model_validate(data), git_dir=tmp_path
+        )
+    assert (tmp_path / "manifest.json").read_bytes() == before
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_manifest_failed_replace_cleans_staging_and_keeps_old_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = importlib.import_module("litl.core.manifest")
+    _empty_entry_points(monkeypatch)
+    recipe = RecipeConfig.model_validate(_recipe_data())
+    module.write_manifest(tmp_path, recipe, git_dir=tmp_path)
+    before = (tmp_path / "manifest.json").read_bytes()
+    error = OSError("manifest replace failed")
+    _watch_manifest_replace(monkeypatch, error=error)
+    with pytest.raises(OSError, match="manifest replace failed") as caught:
+        module.write_manifest(tmp_path, recipe, git_dir=tmp_path)
+    assert caught.value is error
+    assert (tmp_path / "manifest.json").read_bytes() == before
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+class Params(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class SourceParams(Params):
+    corpus: Path
+
+
+class ProbeSettings(Params):
+    delta: float = Field(gt=0)
+
+
+class LearnerParams(Params):
+    settings: ProbeSettings
+
+
+class SignalParams(Params):
+    scale: float = Field(gt=0)
+
+
+class OptimizerParams(Params):
+    batch_size: int = Field(gt=0)
+
+
+class ObserverOptions(Params):
+    prefix: str
+
+
+class ObserverParams(Params):
+    label: str
+    options: ObserverOptions
+
+
+class CorpusSource:
+    capabilities: ClassVar[frozenset[Capability]] = frozenset(
+        {Capability.CONDITIONABLE}
+    )
+    config_schema: ClassVar[type[BaseModel]] = SourceParams
+
+    def __init__(self, corpus: Path) -> None:
+        import pyarrow.parquet as pq
+
+        assert isinstance(corpus, Path), "CLI must pass typed parameter values"
+        self.rows = pq.read_table(corpus).to_pylist()
+        self.cursor = 0
+
+    def generate(self, spec: GenerationSpec, *, seed: int) -> GenerationResult:
+        selected = [
+            self.rows[(self.cursor + seed + i) % len(self.rows)] for i in range(spec.n)
+        ]
+        self.cursor += spec.n
+        examples = tuple(
+            Example(
+                row["id"],
+                {"corpus_id": row["id"], "domain": row["domain"], "text": row["text"]},
+                Provenance("smoke-corpus", seed),
+            )
+            for row in selected
+        )
+        tokens = sum(row["token_count"] for row in selected)
+        return GenerationResult(examples, generated_tokens=tokens, flops=32.0 * tokens)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"cursor": self.cursor}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.cursor = state["cursor"]
+
+
+class StatefulLearner:
+    mode: ClassVar[ProbeMode] = ProbeMode.STATEFUL
+    config_schema: ClassVar[type[BaseModel]] = LearnerParams
+    factory_params: ClassVar[list[LearnerParams]] = []
+    restored_paths: ClassVar[list[Path]] = []
+
+    def __init__(self, *, step_size: float) -> None:
+        self.step_size = step_size
+        self.weight = 4.0
+
+    @classmethod
+    def from_config(cls, params: LearnerParams) -> StatefulLearner:
+        assert isinstance(params, LearnerParams)
+        assert isinstance(params.settings, ProbeSettings)
+        cls.factory_params.append(params)
+        return cls(step_size=params.settings.delta)
+
+    def probe(
+        self,
+        examples: tuple[Example, ...],
+        *,
+        eval_batches: dict[str, tuple[Example, ...]],
+        request: ArtifactRequest,
+        steps: int,
+        seed: int,
+    ) -> ProbeArtifacts:
+        assert request.train_loss_curve
+        before = self.weight
+        self.weight -= self.step_size * steps
+        return ProbeArtifacts(
+            pre_eval_losses=dict.fromkeys(eval_batches, before),
+            post_eval_losses=dict.fromkeys(eval_batches, self.weight),
+            train_loss_curve=(before, self.weight),
+            flops=96.0 * len(examples) * steps,
+            learner_steps=steps,
+        )
+
+    def snapshot(self, output_dir: Path) -> CheckpointRef:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "weights.json").write_text(json.dumps({"weight": self.weight}))
+        return CheckpointRef(output_dir)
+
+    def restore(self, checkpoint: CheckpointRef) -> None:
+        self.weight = json.loads((checkpoint.path / "weights.json").read_text())[
+            "weight"
+        ]
+        self.restored_paths.append(checkpoint.path)
+
+
+class GainSignal:
+    config_schema: ClassVar[type[BaseModel]] = SignalParams
+
+    def __init__(self, scale: float) -> None:
+        self.scale = scale
+
+    def artifact_request(self) -> ArtifactRequest:
+        return ArtifactRequest(
+            pre_eval_losses=True, post_eval_losses=True, train_loss_curve=True
+        )
+
+    def compute(self, artifacts: ProbeArtifacts, ctx: LoopContext) -> SignalResult:
+        gain = self.scale * (
+            artifacts.train_loss_curve[0] - artifacts.train_loss_curve[-1]
+        )
+        return SignalResult(gain, {"gain": gain})
+
+
+class SequentialOptimizer:
+    required_capabilities: ClassVar[frozenset[Capability]] = frozenset()
+    config_schema: ClassVar[type[BaseModel]] = OptimizerParams
+
+    def __init__(self, batch_size: int) -> None:
+        self.batch_size = batch_size
+        self.buffer: tuple[str, ...] = ()
+        self.reward = 0.0
+
+    def ask(self, ctx: LoopContext) -> GenerationSpec:
+        return GenerationSpec(
+            f"spec-{ctx.step}", n=self.batch_size, eval_example_ids=self.buffer
+        )
+
+    def tell(
+        self, spec: GenerationSpec, generated_ids: tuple[str, ...], signal: SignalResult
+    ) -> UpdateDirective | None:
+        self.buffer = generated_ids
+        self.reward += signal.value
+        return None
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"buffer": list(self.buffer), "reward": self.reward}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.buffer, self.reward = tuple(state["buffer"]), state["reward"]
+
+
+class RecordingObserver:
+    config_schema: ClassVar[type[BaseModel]] = ObserverParams
+    instances: ClassVar[list[RecordingObserver]] = []
+
+    def __init__(self, label: str, options: ObserverOptions) -> None:
+        assert isinstance(options, ObserverOptions), (
+            "Do not flatten nested config models"
+        )
+        self.label, self.options = label, options
+        self.starts: list[dict[str, Any]] = []
+        self.events: list[StepEvent] = []
+        self.ends: list[dict[str, Any]] = []
+        self.instances.append(self)
+
+    def on_run_start(self, manifest: dict[str, Any]) -> None:
+        self.starts.append(deepcopy(manifest))
+
+    def on_step(self, event: StepEvent) -> None:
+        self.events.append(deepcopy(event))
+
+    def on_eval(self, event: EvalEvent) -> None:
+        pass
+
+    def on_run_end(self, summary: dict[str, Any]) -> None:
+        self.ends.append(deepcopy(summary))
+
+
+def _registry(monkeypatch: pytest.MonkeyPatch) -> PluginRegistry:
+    _empty_entry_points(monkeypatch)
+    monkeypatch.setattr(RecordingObserver, "instances", [])
+    monkeypatch.setattr(StatefulLearner, "factory_params", [])
+    monkeypatch.setattr(StatefulLearner, "restored_paths", [])
+    registry = PluginRegistry()
+    for kind, name, cls in (
+        (SlotKind.SOURCE, "corpus", CorpusSource),
+        (SlotKind.LEARNER, "stateful", StatefulLearner),
+        (SlotKind.SIGNAL, "gain", GainSignal),
+        (SlotKind.OPTIMIZER, "sequential", SequentialOptimizer),
+        (SlotKind.OBSERVER, "record", RecordingObserver),
+    ):
+        registry.register(kind, name, cls)
+    return registry
+
+
+def _fixed_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the real driver and budget, replacing only constructor clock inputs."""
+    from litl.core.budget import ComputeBudgetTracker
+    from litl.core.loop import LoopDriver
+
+    driver_init = LoopDriver.__init__
+    budget_init = ComputeBudgetTracker.__init__
+
+    def init_driver(self: LoopDriver, *args: Any, **kwargs: Any) -> None:
+        kwargs["clock"] = lambda: 0.0
+        driver_init(self, *args, **kwargs)
+
+    def init_budget(self: ComputeBudgetTracker, *args: Any, **kwargs: Any) -> None:
+        kwargs["clock"] = lambda: 0.0
+        budget_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(LoopDriver, "__init__", init_driver)
+    monkeypatch.setattr(ComputeBudgetTracker, "__init__", init_budget)
+
+
+def _write_recipe(tmp_path: Path, *, observers: bool = False) -> Path:
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(yaml.safe_dump(_recipe_data(observers=observers)))
+    return recipe
+
+
+def _step_records(run_dir: Path) -> list[dict[str, Any]]:
+    rows = [
+        json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()
+    ]
+    return [row for row in rows if row["event_type"] == "step"]
+
+
+def _step_bytes(run_dir: Path) -> list[bytes]:
+    return [
+        line
+        for line in (run_dir / "events.jsonl").read_bytes().splitlines()
+        if json.loads(line)["event_type"] == "step"
+    ]
+
+
+@pytest.mark.parametrize("configured_observers", [False, True])
+def test_cli_five_step_search_writes_artifacts_and_instantiates_typed_plugins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured_observers: bool
+) -> None:
+    cli = importlib.import_module("litl.cli")
+    import pyarrow.parquet as pq
+
+    registry = _registry(monkeypatch)
+    _fixed_clock(monkeypatch)
+    recipe_path = _write_recipe(tmp_path, observers=configured_observers)
+    run_dir = tmp_path / "run"
+    assert (
+        cli.main(
+            [
+                "search",
+                str(recipe_path),
+                "--out",
+                str(run_dir),
+                "--set",
+                "loop.seed=11",
+            ],
+            registry=registry,
+        )
+        == 0
+    )
+    expected_data = _recipe_data(observers=configured_observers)
+    expected_data["loop"]["seed"] = 11
+    recipe = RecipeConfig.model_validate(expected_data)
+    manifest = _strict_json(run_dir / "manifest.json")
+    assert manifest["recipe"] == recipe.model_dump(mode="json")
+    assert manifest["seed"] == 11
+    assert manifest["canonical_hash"] == recipe.canonical_hash()
+    events = _step_records(run_dir)
+    assert [row["step"] for row in events] == list(range(5))
+    assert all(row["source_train_flops"] == 0.0 for row in events)
+    assert all(row["signal"]["value"] == 0.5 for row in events)
+    store = ExampleStore(run_dir / "store")
+    assert len(store) == 10
+    assert (run_dir / "cache" / "index.json").is_file()
+    corpus = {row["id"]: row for row in _expected_rows()}
+    samples = pq.read_table(run_dir / "samples.parquet").to_pylist()
+    assert [row["step"] for row in samples] == [1, 1, 3, 3]
+    for row in samples:
+        assert row["example_id"] in events[row["step"]]["generated_ids"]
+        payload = loads_plain(row["payload"])
+        original = corpus[payload["corpus_id"]]
+        assert payload["text"] == original["text"]
+        assert payload["domain"] == original["domain"]
+        assert row["example_id"] == original["id"]
+        assert row["source"] == "smoke-corpus"
+        assert store.get_by_ids((row["example_id"],))[0].payload == payload
+    for completed in (2, 4):
+        checkpoint = run_dir / "checkpoints" / f"step_{completed:06d}"
+        assert _strict_json(checkpoint / "state.json")["completed_steps"] == completed
+    assert not list(run_dir.rglob("*.tmp"))
+    assert len(StatefulLearner.factory_params) == 1
+    assert StatefulLearner.factory_params[0].settings.delta == 0.125
+    assert [item.label for item in RecordingObserver.instances] == (
+        ["first", "second"] if configured_observers else []
+    )
+    for observer in RecordingObserver.instances:
+        assert observer.options.prefix == observer.label + ":"
+        assert observer.starts == [manifest]
+        assert [event.step for event in observer.events] == list(range(5))
+        assert len(observer.ends) == 1 and observer.ends[0]["completed_steps"] == 5
+
+
+@pytest.mark.usefixtures("deterministic_cpu")
+@pytest.mark.parametrize("resume_kind", ["checkpoint", "run-directory"])
+def test_cli_resume_rewinds_to_checkpoint_and_matches_uninterrupted_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume_kind: str
+) -> None:
+    cli = importlib.import_module("litl.cli")
+    import pyarrow.parquet as pq
+
+    registry = _registry(monkeypatch)
+    _fixed_clock(monkeypatch)
+    recipe = _write_recipe(tmp_path)
+    reference, resumed = tmp_path / "reference", tmp_path / "resumed"
+    assert (
+        cli.main(
+            ["search", str(recipe), "--out", str(reference), "--set", "loop.seed=11"],
+            registry=registry,
+        )
+        == 0
+    )
+    assert (
+        cli.main(
+            [
+                "search",
+                str(recipe),
+                "--out",
+                str(resumed),
+                "--set",
+                "budget.max_steps=3",
+                "--set",
+                "loop.seed=11",
+            ],
+            registry=registry,
+        )
+        == 0
+    )
+    assert [row["step"] for row in _step_records(resumed)] == [0, 1, 2]
+    checkpoint = resumed / "checkpoints" / "step_000002"
+    assert checkpoint.is_dir()
+    resume = checkpoint if resume_kind == "checkpoint" else resumed
+    assert (
+        cli.main(
+            [
+                "search",
+                str(recipe),
+                "--resume",
+                str(resume),
+                "--set",
+                "budget.max_steps=5",
+                "--set",
+                "loop.seed=11",
+            ],
+            registry=registry,
+        )
+        == 0
+    )
+    assert [row["step"] for row in _step_records(resumed)] == list(range(5))
+    assert _step_bytes(resumed) == _step_bytes(reference)
+    assert (
+        pq.read_table(resumed / "samples.parquet").to_pylist()
+        == pq.read_table(reference / "samples.parquet").to_pylist()
+    )
+    assert (
+        _strict_json(resumed / "manifest.json")["canonical_hash"]
+        == _strict_json(reference / "manifest.json")["canonical_hash"]
+    )
+    assert checkpoint in StatefulLearner.restored_paths[-1].parents
+    assert not list(resumed.rglob("*.tmp"))
+
+
+def test_cli_run_directory_resume_selects_latest_completed_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = importlib.import_module("litl.cli")
+    registry = _registry(monkeypatch)
+    _fixed_clock(monkeypatch)
+    recipe = _write_recipe(tmp_path)
+    run_dir = tmp_path / "run"
+    assert (
+        cli.main(
+            ["search", str(recipe), "--out", str(run_dir), "--set", "loop.seed=11"],
+            registry=registry,
+        )
+        == 0
+    )
+    before = _step_bytes(run_dir)
+    assert (
+        cli.main(
+            ["search", str(recipe), "--resume", str(run_dir), "--set", "loop.seed=11"],
+            registry=registry,
+        )
+        == 0
+    )
+    assert (
+        run_dir / "checkpoints" / "step_000004"
+        in StatefulLearner.restored_paths[-1].parents
+    )
+    assert _step_bytes(run_dir) == before
+
+
+@pytest.mark.parametrize(
+    "failure,expected",
+    [
+        ("missing-recipe", "missing.yaml"),
+        ("invalid-value", "batch_size"),
+        ("invalid-override", "override"),
+        ("unknown-plugin", "missing-source"),
+        ("missing-checkpoint", "checkpoint"),
+    ],
+)
+def test_cli_errors_return_one_and_explain_on_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+    expected: str,
+) -> None:
+    cli = importlib.import_module("litl.cli")
+    registry = _registry(monkeypatch)
+    recipe = _write_recipe(tmp_path)
+    args = ["search", str(recipe), "--out", str(tmp_path / "output")]
+    if failure == "missing-recipe":
+        args[1] = str(tmp_path / "missing.yaml")
+    elif failure == "invalid-value":
+        args.extend(["--set", "loop.batch_size=0"])
+    elif failure == "invalid-override":
+        args.extend(["--set", "not-an-override"])
+    elif failure == "unknown-plugin":
+        data = _recipe_data()
+        data["source"]["type"] = "missing-source"
+        recipe.write_text(yaml.safe_dump(data))
+    else:
+        empty = tmp_path / "empty-run"
+        empty.mkdir()
+        args.extend(["--resume", str(empty)])
+    assert cli.main(args, registry=registry) == 1
+    error = capsys.readouterr().err
+    assert expected in error.lower()
+    assert "Traceback" not in error
+
+
+def test_cli_invalid_arguments_follow_argparse_exit_convention(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli = importlib.import_module("litl.cli")
+    with pytest.raises(SystemExit) as caught:
+        cli.main(["search"])
+    assert caught.value.code == 2
+    assert "usage:" in capsys.readouterr().err.lower()
+
+
+def test_cli_console_script_registration() -> None:
+    importlib.import_module("litl.cli")
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert config["project"]["scripts"]["litl"] == "litl.cli:main"
+
+
+@pytest.mark.parametrize("invocation", ["console", "module"])
+def test_cli_help_exits_zero_under_one_second(invocation: str) -> None:
+    importlib.import_module("litl.cli")
+    if invocation == "console":
+        executable = shutil.which("litl")
+        assert executable is not None, "Install the litl console script"
+        command = [executable, "--help"]
+    else:
+        command = [sys.executable, "-m", "litl.cli", "--help"]
+    started = time.perf_counter()
+    result = subprocess.run(
+        command, capture_output=True, text=True, timeout=1.0, check=False
+    )
+    elapsed = time.perf_counter() - started
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert elapsed < 1.0
+    assert "usage:" in result.stdout.lower() and "search" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "module", ["litl.cli", "litl.core.executor", "litl.core.manifest"]
+)
+def test_step_seven_imports_never_import_torch(module: str) -> None:
+    importlib.import_module(module)
+    script = f"""
+import importlib
+import importlib.abc
+import sys
+
+class NoTorch(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'torch' or fullname.startswith('torch.'):
+            raise AssertionError('Unexpected Torch import: ' + fullname)
+        return None
+
+sys.meta_path.insert(0, NoTorch())
+importlib.import_module({module!r})
+assert not any(name == 'torch' or name.startswith('torch.') for name in sys.modules)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

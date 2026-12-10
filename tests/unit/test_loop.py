@@ -1,0 +1,1480 @@
+"""Step 6 Pass A: executable contracts, with target imports deferred to tests.
+
+No production Step 6 implementation is supplied here. Stateful mocks consume
+all available CPU RNG streams so checkpoint tests exercise actual restoration.
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import inspect
+import json
+import os
+import random
+import subprocess
+import sys
+from collections.abc import Sequence
+from copy import deepcopy
+from dataclasses import FrozenInstanceError, asdict, dataclass, fields, is_dataclass
+from pathlib import Path
+from typing import Any, ClassVar
+
+import numpy as np
+import pytest
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from litl.core.cache import CachedGeneration, ContentAddressedCache
+from litl.core.config import BudgetConfig, LoopConfig, RecipeConfig, SlotConfig
+from litl.core.errors import CapabilityMismatchError, RecipeValidationError
+from litl.core.interfaces import (
+    ArtifactRequest,
+    Capability,
+    CheckpointRef,
+    EvalEvent,
+    Example,
+    GenerationResult,
+    GenerationSpec,
+    LoopContext,
+    Observer,
+    ProbeArtifacts,
+    ProbeMode,
+    Provenance,
+    SignalResult,
+    StepEvent,
+    TrainableSource,
+    UpdateDirective,
+    UpdateResult,
+    WeightUpdate,
+)
+from litl.core.store import ExampleStore, dumps_plain, loads_plain
+from litl.testing import ObserverContractTests
+
+
+class FakeClock:
+    def __init__(self, now: float = 100.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _record(tracker: Any, **overrides: Any) -> None:
+    values = {
+        "source_gen_flops": 12.0,
+        "source_train_flops": 18.0,
+        "learner_flops": 30.0,
+        "generated_tokens": 8,
+        "learner_steps": 2,
+        "step_wall_clock_seconds": 1.0,
+    }
+    tracker.record_step(**(values | overrides))
+
+
+@pytest.mark.parametrize(
+    "name,factor",
+    [
+        ("estimate_forward_flops", 2.0),
+        ("estimate_train_flops", 6.0),
+    ],
+)
+@pytest.mark.parametrize(
+    "params,tokens", [(0, 0), (0, 9), (7, 0), (7, 11), (124_000_000, 512)]
+)
+def test_flops_estimators_exact(
+    name: str, factor: float, params: int, tokens: int
+) -> None:
+    budget = importlib.import_module("litl.core.budget")
+    result = getattr(budget, name)(params, tokens)
+    assert type(result) is float
+    assert result == factor * params * tokens
+
+
+@pytest.mark.parametrize("name", ["estimate_forward_flops", "estimate_train_flops"])
+@pytest.mark.parametrize("params,tokens", [(-1, 0), (0, -1), (-2, -3)])
+def test_flops_estimators_reject_negatives(name: str, params: int, tokens: int) -> None:
+    budget = importlib.import_module("litl.core.budget")
+    with pytest.raises(ValueError, match="(?i)(negative|non.?negative|>=|at least)"):
+        getattr(budget, name)(params, tokens)
+
+
+@pytest.mark.parametrize(
+    "bound",
+    [
+        {"max_steps": 3},
+        {"max_total_flops": 125.0},
+        {"max_wall_clock_seconds": 3.0},
+    ],
+)
+def test_budget_each_bound_stops_at_crossing(bound: dict[str, Any]) -> None:
+    module = importlib.import_module("litl.core.budget")
+    clock = FakeClock()
+    tracker = module.ComputeBudgetTracker(BudgetConfig(**bound), clock=clock)
+    assert tracker.steps == tracker.learner_steps == tracker.generated_tokens == 0
+    assert tracker.wall_clock_seconds == 0.0
+    assert tracker.total_flops == 0.0
+    for slot in ("source_gen_flops", "source_train_flops", "learner_flops"):
+        assert getattr(tracker, slot) == 0.0
+    for _ in range(3):
+        assert not tracker.is_exhausted()
+        assert tracker.exhaustion_reason() is None
+        clock.advance(1.0)
+        _record(tracker)
+    assert tracker.is_exhausted()
+    assert isinstance(tracker.exhaustion_reason(), str)
+    assert tracker.exhaustion_reason()
+    assert tracker.steps == 3
+    assert tracker.learner_steps == 6
+    assert tracker.generated_tokens == 24
+    assert tracker.wall_clock_seconds == 3.0
+    assert tracker.total_flops == 180.0
+
+
+@pytest.mark.parametrize(
+    "unknown", ["source_gen_flops", "source_train_flops", "learner_flops"]
+)
+def test_unknown_flops_stay_unknown_through_json_resume(unknown: str) -> None:
+    module = importlib.import_module("litl.core.budget")
+    config = BudgetConfig(max_steps=6)
+    clock = FakeClock()
+    tracker = module.ComputeBudgetTracker(config, clock=clock)
+    zeros = dict.fromkeys(
+        ("source_gen_flops", "source_train_flops", "learner_flops"), 0.0
+    )
+    clock.advance(1.0)
+    _record(tracker, **(zeros | {unknown: None}))
+    clock.advance(1.0)
+    _record(tracker, **zeros)
+    assert tracker.total_flops is None
+    state = json.loads(json.dumps(tracker.state_dict(), allow_nan=False))
+    # A new clock origin must not charge checkpoint downtime to the run.
+    restored_clock = FakeClock(10_000.0)
+    restored = module.ComputeBudgetTracker(config, clock=restored_clock)
+    restored.load_state_dict(state)
+    assert restored.state_dict() == state
+    assert restored.steps == 2
+    assert restored.generated_tokens == 16
+    assert restored.learner_steps == 4
+    assert restored.wall_clock_seconds == 2.0
+    for slot in zeros:
+        if slot == unknown:
+            assert getattr(restored, slot) is None
+        else:
+            assert getattr(restored, slot) == 0.0
+    restored_clock.advance(1.0)
+    _record(restored)
+    assert getattr(restored, unknown) is None
+    assert restored.total_flops is None
+    assert restored.wall_clock_seconds == 3.0
+
+
+@pytest.mark.parametrize(
+    "slot", ["source_gen_flops", "source_train_flops", "learner_flops"]
+)
+def test_unknown_flops_rejected_under_flops_cap(slot: str) -> None:
+    module = importlib.import_module("litl.core.budget")
+    tracker = module.ComputeBudgetTracker(
+        BudgetConfig(max_total_flops=100.0), clock=FakeClock()
+    )
+    _record(tracker)
+    before = tracker.state_dict()
+    total_before = tracker.total_flops
+    with pytest.raises(RecipeValidationError, match="(?i)(flops|unknown)"):
+        _record(tracker, **{slot: None})
+    assert tracker.state_dict() == before
+    assert tracker.total_flops == total_before == 60.0
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "source_gen_flops",
+        "source_train_flops",
+        "learner_flops",
+        "step_wall_clock_seconds",
+    ],
+)
+@pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf"), -float("inf")])
+def test_budget_rejects_invalid_float_accounting(field: str, value: float) -> None:
+    module = importlib.import_module("litl.core.budget")
+    tracker = module.ComputeBudgetTracker(BudgetConfig(max_steps=3))
+    with pytest.raises(ValueError, match="(?i)(finite|negative|flops|wall|seconds)"):
+        _record(tracker, **{field: value})
+
+
+@pytest.mark.parametrize("field", ["generated_tokens", "learner_steps"])
+@pytest.mark.parametrize("value", [-1, 1.5, True])
+def test_budget_rejects_invalid_integer_accounting(field: str, value: Any) -> None:
+    module = importlib.import_module("litl.core.budget")
+    tracker = module.ComputeBudgetTracker(BudgetConfig(max_steps=3))
+    with pytest.raises((TypeError, ValueError), match="(?i)(integer|int|tokens|steps)"):
+        _record(tracker, **{field: value})
+
+
+def _example(example_id: str = "seed", seed: int = 17) -> Example:
+    return Example(
+        example_id,
+        {"text": f"héllo {example_id}", "values": [1, 2]},
+        Provenance("mock", seed),
+    )
+
+
+def _event(step: int) -> StepEvent:
+    return StepEvent(
+        step=step,
+        spec_id=f"spec-{step}",
+        signal=SignalResult(0.5, {"gain": 0.5}),
+        generated_ids=(f"example-{step}",),
+        source_gen_flops=None,
+        source_train_flops=0.0,
+        learner_flops=30.0,
+        generated_tokens=8,
+        learner_steps=2,
+        wall_clock_seconds=1.0,
+    )
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise AssertionError(f"Non-finite JSON constant: {value}")
+
+
+def _events(root: Path) -> list[dict[str, Any]]:
+    return [
+        json.loads(line, parse_constant=_reject_json_constant)
+        for line in (root / "events.jsonl").read_text().splitlines()
+    ]
+
+
+def _sample_rows(root: Path) -> list[dict[str, Any]]:
+    parquet = importlib.import_module("pyarrow.parquet")
+    return list(parquet.read_table(root / "samples.parquet").to_pylist())
+
+
+def _assert_no_tmp(root: Path) -> None:
+    assert not list(root.rglob("*.tmp"))
+
+
+def _watch_replaces(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path, Path]]:
+    calls: list[tuple[Path, Path]] = []
+    real_replace = os.replace
+
+    def replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        source, destination = Path(src), Path(dst)
+        assert source.exists(), f"Missing atomic staging path: {source}"
+        if destination.name.startswith("step_"):
+            assert source.is_dir() and source.name.endswith(".tmp")
+            state = json.loads((source / "state.json").read_text())
+            assert state["completed_steps"] == int(
+                destination.name.removeprefix("step_")
+            )
+            assert list(source.rglob("learner_weights.npy"))
+            assert list(source.rglob("source_weights.npy"))
+        calls.append((source, destination))
+        real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace)
+    for module_name in (
+        "litl.core.observers",
+        "litl.core.loop",
+        "litl.core.store",
+        "litl.core.cache",
+    ):
+        module = sys.modules.get(module_name)
+        if module is not None:
+            for name, value in tuple(vars(module).items()):
+                if value is real_replace:
+                    monkeypatch.setattr(module, name, replace)
+    return calls
+
+
+class TestJsonlObserverContract(ObserverContractTests):
+    @pytest.fixture(autouse=True)
+    def observer_directory(self, tmp_path: Path) -> None:
+        self.run_dir = tmp_path
+
+    def make_observer(self) -> Observer:
+        module = importlib.import_module("litl.core.observers")
+        observer: Observer = module.JsonlObserver(self.run_dir)
+        return observer
+
+
+def test_jsonl_config_is_frozen_strict_and_validated(tmp_path: Path) -> None:
+    module = importlib.import_module("litl.core.observers")
+    schema = module.JsonlObserverConfig
+    assert issubclass(schema, BaseModel)
+    assert module.JsonlObserver.config_schema is schema
+    config = schema(run_dir=tmp_path)
+    assert config.run_dir == tmp_path
+    assert config.sample_log_every is None
+    with pytest.raises(ValidationError, match="frozen"):
+        config.run_dir = tmp_path / "other"
+    with pytest.raises(ValidationError, match="extra"):
+        schema(run_dir=tmp_path, unexpected=True)
+    for interval in (0, -1):
+        with pytest.raises(ValidationError):
+            schema(run_dir=tmp_path, sample_log_every=interval)
+
+
+def test_jsonl_appends_flushes_versions_and_preserves_null(tmp_path: Path) -> None:
+    module = importlib.import_module("litl.core.observers")
+    for step in range(2):
+        observer = module.JsonlObserver(tmp_path)
+        observer.on_run_start({"name": "flush-test"})
+        try:
+            event = _event(step)
+            observer.on_step(event)
+            # Read while the observer is still open: closing cannot supply the flush.
+            records = _events(tmp_path)
+            assert len(records) == 2 * step + 1
+            assert records[-1] == json.loads(json.dumps(asdict(event))) | {
+                "event_type": "step"
+            }
+            assert records[-1]["source_gen_flops"] is None
+            assert records[-1]["source_train_flops"] == 0.0
+            evaluation = EvalEvent(step, {"loss": 0.25}, cumulative_flops=None)
+            observer.on_eval(evaluation)
+            assert _events(tmp_path)[-1] == asdict(evaluation) | {"event_type": "eval"}
+        finally:
+            observer.on_run_end({"completed_steps": step + 1})
+    assert [row["event_type"] for row in _events(tmp_path)] == ["step", "eval"] * 2
+
+
+@pytest.mark.parametrize("kind", ["step", "eval"])
+def test_jsonl_rejects_nonfinite_json(tmp_path: Path, kind: str) -> None:
+    module = importlib.import_module("litl.core.observers")
+    observer = module.JsonlObserver(tmp_path)
+    observer.on_run_start({})
+    try:
+        with pytest.raises(ValueError):
+            if kind == "step":
+                observer.on_step(StepEvent(0, "bad", SignalResult(float("nan"))))
+            else:
+                observer.on_eval(EvalEvent(0, {"loss": float("inf")}))
+    finally:
+        observer.on_run_end({})
+
+
+@pytest.mark.parametrize("interval", [None, 2])
+def test_samples_interval_atomicity_and_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interval: int | None
+) -> None:
+    module = importlib.import_module("litl.core.observers")
+    replacements = _watch_replaces(monkeypatch)
+    observer = module.JsonlObserver(tmp_path, sample_log_every=interval)
+    observer.on_run_start({})
+    expected: list[tuple[int, Example, float]] = []
+    try:
+        for step in range(5):
+            examples = (_example(f"a-{step}", step), _example(f"b-{step}", step + 1))
+            signal = SignalResult(step + 0.25)
+            before = (tmp_path / "samples.parquet").read_bytes() if expected else None
+            observer.record_samples(step, examples, signal)
+            due = interval is not None and (step + 1) % interval == 0
+            if due:
+                expected.extend((step, item, signal.value) for item in examples)
+                rows = _sample_rows(tmp_path)
+                assert len(rows) == len(expected)
+                for row, (saved_step, item, value) in zip(rows, expected, strict=True):
+                    assert row["step"] == saved_step
+                    assert row["example_id"] == item.id
+                    assert row["source"] == item.provenance.source
+                    assert row["seed"] == item.provenance.seed
+                    assert loads_plain(row["payload"]) == item.payload
+                    assert row["signal_value"] == value
+            elif before is None:
+                assert not (tmp_path / "samples.parquet").exists()
+            else:
+                assert (tmp_path / "samples.parquet").read_bytes() == before
+    finally:
+        observer.on_run_end({})
+    writes = [(src, dst) for src, dst in replacements if dst.name == "samples.parquet"]
+    assert len(writes) == (0 if interval is None else 2)
+    assert all(src.name.endswith(".tmp") for src, _ in writes)
+    _assert_no_tmp(tmp_path)
+
+
+@pytest.mark.parametrize("completed_steps", [0, 3, 5])
+def test_observer_rewind_atomically_drops_future_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, completed_steps: int
+) -> None:
+    module = importlib.import_module("litl.core.observers")
+    observer = module.JsonlObserver(tmp_path, sample_log_every=1)
+    observer.on_run_start({})
+    try:
+        for step in range(5):
+            observer.on_step(_event(step))
+            observer.on_eval(EvalEvent(step, {"loss": float(step)}))
+            observer.record_samples(
+                step, (_example(f"e-{step}"),), SignalResult(float(step))
+            )
+        old_events, old_samples = _events(tmp_path), _sample_rows(tmp_path)
+        replacements = _watch_replaces(monkeypatch)
+        observer.rewind(completed_steps)
+        assert _events(tmp_path) == [
+            row for row in old_events if row["step"] < completed_steps
+        ]
+        assert _sample_rows(tmp_path) == [
+            row for row in old_samples if row["step"] < completed_steps
+        ]
+        if completed_steps < 5:
+            for name in ("events.jsonl", "samples.parquet"):
+                assert any(
+                    dst.name == name and src.name.endswith(".tmp")
+                    for src, dst in replacements
+                )
+        # Rewind must leave the live writer attached to the replaced file.
+        observer.on_step(_event(completed_steps))
+        observer.record_samples(completed_steps, (_example("new"),), SignalResult(7.0))
+        steps = [
+            row["step"] for row in _events(tmp_path) if row["event_type"] == "step"
+        ]
+        assert steps == list(range(completed_steps + 1))
+        assert _sample_rows(tmp_path)[-1]["example_id"] == "new"
+    finally:
+        observer.on_run_end({})
+    _assert_no_tmp(tmp_path)
+
+
+class MockConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+def _assert_driver_caller() -> None:
+    """The operation's immediate caller must belong to the loop module."""
+    frame = inspect.currentframe()
+    try:
+        assert frame is not None and frame.f_back is not None
+        caller = frame.f_back.f_back
+        assert caller is not None
+        assert caller.f_globals["__name__"] == "litl.core.loop", (
+            f"Driver-owned operation called from {caller.f_globals['__name__']}"
+        )
+    finally:
+        del frame
+
+
+def _random_draw() -> float:
+    value = random.random() + float(np.random.random())
+    if importlib.util.find_spec("torch") is not None:
+        torch = importlib.import_module("torch")
+        value += float(torch.rand((), device="cpu").item())
+    return value
+
+
+def _seed_rng(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    if importlib.util.find_spec("torch") is not None:
+        importlib.import_module("torch").manual_seed(seed)
+
+
+class TracedStore(ExampleStore):
+    def __init__(self, root: Path, trace: list[str]) -> None:
+        super().__init__(root)
+        self.trace = trace
+        self.lookups: list[tuple[str, ...]] = []
+
+    def get_by_ids(self, ids: Sequence[str]) -> tuple[Example, ...]:
+        _assert_driver_caller()
+        self.trace.append("get_by_ids")
+        self.lookups.append(tuple(ids))
+        return super().get_by_ids(ids)
+
+    def put_batch(self, examples: Sequence[Example]) -> tuple[str, ...]:
+        self.trace.append("put_batch")
+        return super().put_batch(examples)
+
+
+class MockSource:
+    capabilities: ClassVar[frozenset[Capability]] = frozenset(
+        {Capability.CONDITIONABLE}
+    )
+    config_schema: ClassVar[type[BaseModel]] = MockConfig
+
+    def __init__(self, trace: list[str], clock: FakeClock) -> None:
+        self.trace, self.clock = trace, clock
+        self.weights = np.array([0.25, -0.5], dtype=np.float64)
+        self.cursor = 0
+        self.flops: float | None = 12.0
+        self.generated: list[tuple[Example, ...]] = []
+        self.restores = 0
+
+    def generate(self, spec: GenerationSpec, *, seed: int) -> GenerationResult:
+        _assert_driver_caller()
+        self.trace.append("generate")
+        self.clock.advance(0.125)
+        rng = np.random.default_rng(seed)
+        examples = tuple(
+            Example(
+                f"{spec.id}-{self.cursor}-{i}",
+                {
+                    "text": f"sample {i}",
+                    "features": (self.weights + rng.random(2)).tolist(),
+                },
+                Provenance("mock", seed),
+            )
+            for i in range(spec.n)
+        )
+        self.cursor += spec.n
+        self.generated.append(examples)
+        return GenerationResult(examples, generated_tokens=8, flops=self.flops)
+
+    def state_dict(self) -> dict[str, Any]:
+        # Weights deliberately live only in the trainable source snapshot.
+        return {"cursor": self.cursor}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.cursor = state["cursor"]
+        self.restores += 1
+        _random_draw()  # The driver must restore RNG states after every slot.
+
+
+class MockTrainableSource(MockSource):
+    capabilities: ClassVar[frozenset[Capability]] = frozenset({Capability.TRAINABLE})
+
+    def __init__(self, trace: list[str], clock: FakeClock) -> None:
+        super().__init__(trace, clock)
+        self.updates: list[WeightUpdate] = []
+        self.update_flops: float | None = 18.0
+        self.snapshot_restores = 0
+
+    def update_weights(self, update: WeightUpdate) -> UpdateResult:
+        _assert_driver_caller()
+        self.trace.append("update_weights")
+        self.clock.advance(0.375)
+        self.updates.append(deepcopy(update))
+        self.weights += sum(update.advantages) * 0.01 + _random_draw() * 0.001
+        return UpdateResult(self.update_flops, {"gain": float(sum(update.advantages))})
+
+    def snapshot(self, output_dir: Path) -> CheckpointRef:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        np.save(output_dir / "source_weights.npy", self.weights, allow_pickle=False)
+        return CheckpointRef(output_dir)
+
+    def restore(self, checkpoint: CheckpointRef) -> None:
+        self.weights = np.load(
+            checkpoint.path / "source_weights.npy", allow_pickle=False
+        )
+        self.snapshot_restores += 1
+        _random_draw()
+
+
+class MockLearner:
+    mode: ClassVar[ProbeMode] = ProbeMode.STATEFUL
+    config_schema: ClassVar[type[BaseModel]] = MockConfig
+
+    def __init__(self, trace: list[str], clock: FakeClock) -> None:
+        self.trace, self.clock = trace, clock
+        self.weights = np.array([1.0, -0.0], dtype=np.float64)
+        self.flops: float | None = 30.0
+        self.calls: list[dict[str, Any]] = []
+        self.restores = 0
+
+    def probe(
+        self,
+        examples: tuple[Example, ...],
+        *,
+        eval_batches: dict[str, tuple[Example, ...]],
+        request: ArtifactRequest,
+        steps: int,
+        seed: int,
+    ) -> ProbeArtifacts:
+        self.trace.append("probe")
+        self.clock.advance(0.5)
+        self.calls.append(
+            deepcopy(
+                {
+                    "examples": examples,
+                    "eval_batches": eval_batches,
+                    "request": request,
+                    "steps": steps,
+                    "seed": seed,
+                }
+            )
+        )
+        before = float(self.weights[0])
+        increment = sum(float(item.payload["features"][0]) for item in examples) * 0.001
+        self.weights += increment + _random_draw() * 0.01
+        return ProbeArtifacts(
+            pre_eval_losses=dict.fromkeys(eval_batches, before),
+            post_eval_losses=dict.fromkeys(eval_batches, float(self.weights[0])),
+            train_loss_curve=(before, float(self.weights[0])),
+            flops=self.flops,
+            learner_steps=steps,
+        )
+
+    def snapshot(self, output_dir: Path) -> CheckpointRef:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        np.save(output_dir / "learner_weights.npy", self.weights, allow_pickle=False)
+        return CheckpointRef(output_dir)
+
+    def restore(self, checkpoint: CheckpointRef) -> None:
+        self.weights = np.load(
+            checkpoint.path / "learner_weights.npy", allow_pickle=False
+        )
+        self.restores += 1
+        _random_draw()
+
+
+class MockSignal:
+    config_schema: ClassVar[type[BaseModel]] = MockConfig
+
+    def __init__(self, trace: list[str]) -> None:
+        self.trace = trace
+        self.results: list[SignalResult] = []
+        self.contexts: list[LoopContext] = []
+
+    def artifact_request(self) -> ArtifactRequest:
+        return ArtifactRequest(
+            pre_eval_losses=True, post_eval_losses=True, train_loss_curve=True
+        )
+
+    def compute(self, artifacts: ProbeArtifacts, ctx: LoopContext) -> SignalResult:
+        self.trace.append("compute")
+        self.contexts.append(ctx)
+        value = artifacts.train_loss_curve[-1] - artifacts.train_loss_curve[0]
+        result = SignalResult(
+            value, {"gain": value}, {"curve": list(artifacts.train_loss_curve)}
+        )
+        self.results.append(result)
+        return result
+
+
+class InjectedCrash(RuntimeError):
+    """Deliberately interrupt between completed steps."""
+
+
+class MockOptimizer:
+    config_schema: ClassVar[type[BaseModel]] = MockConfig
+    required_capabilities: ClassVar[frozenset[Capability]] = frozenset()
+
+    def __init__(
+        self, trace: list[str], *, update: bool = True, crash_at: int | None = None
+    ) -> None:
+        self.trace, self.update, self.crash_at = trace, update, crash_at
+        self.buffer: tuple[str, ...] = ("seed",)
+        self.count = 0
+        self.reward = 0.0
+        self.contexts: list[LoopContext] = []
+        self.tells: list[tuple[GenerationSpec, tuple[str, ...], SignalResult]] = []
+        self.restores = 0
+
+    def ask(self, ctx: LoopContext) -> GenerationSpec:
+        if ctx.step == self.crash_at:
+            raise InjectedCrash(f"interrupted before step {ctx.step}")
+        self.trace.append("ask")
+        self.contexts.append(ctx)
+        return GenerationSpec(
+            f"spec-{ctx.step}",
+            n=2,
+            eval_example_ids=self.buffer,
+            conditioning={"step": ctx.step},
+        )
+
+    def tell(
+        self, spec: GenerationSpec, generated_ids: tuple[str, ...], signal: SignalResult
+    ) -> UpdateDirective | None:
+        self.trace.append("tell")
+        self.tells.append((spec, generated_ids, signal))
+        self.buffer = generated_ids
+        self.count += 1
+        self.reward += signal.value
+        if not self.update:
+            return None
+        # Reverse order and distinct advantages detect incorrectly resolved IDs.
+        return UpdateDirective(
+            tuple(reversed(generated_ids)),
+            (signal.value, -2 * signal.value),
+            {"spec": spec.id},
+        )
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"buffer": list(self.buffer), "count": self.count, "reward": self.reward}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.buffer = tuple(state["buffer"])
+        self.count, self.reward = state["count"], state["reward"]
+        self.restores += 1
+        _random_draw()
+
+
+class RecordingObserver:
+    config_schema: ClassVar[type[BaseModel]] = MockConfig
+
+    def __init__(self, trace: list[str]) -> None:
+        self.trace = trace
+        self.starts: list[dict[str, Any]] = []
+        self.ends: list[dict[str, Any]] = []
+        self.events: list[StepEvent] = []
+
+    def on_run_start(self, manifest: dict[str, Any]) -> None:
+        self.trace.append("on_run_start")
+        self.starts.append(deepcopy(manifest))
+
+    def on_step(self, event: StepEvent) -> None:
+        self.trace.append("on_step")
+        self.events.append(deepcopy(event))
+
+    def on_eval(self, event: EvalEvent) -> None:
+        pass
+
+    def on_run_end(self, summary: dict[str, Any]) -> None:
+        self.trace.append("on_run_end")
+        self.ends.append(deepcopy(summary))
+
+
+@dataclass
+class Harness:
+    driver: Any
+    source: MockSource
+    learner: MockLearner
+    signal: MockSignal
+    optimizer: MockOptimizer
+    store: TracedStore
+    budget: Any
+    observer: RecordingObserver
+    trace: list[str]
+    root: Path
+    jsonl: Any
+
+
+def _harness(
+    root: Path,
+    *,
+    config: BudgetConfig | None = None,
+    trainable: bool = True,
+    update: bool = True,
+    crash_at: int | None = None,
+    extra_observers: Sequence[Observer] = (),
+    sample_every: int | None = 1,
+    checkpoint_every: int = 3,
+    clock: FakeClock | None = None,
+) -> Harness:
+    # Runtime-only imports keep collection independent of unimplemented modules.
+    loop = importlib.import_module("litl.core.loop")
+    budgets = importlib.import_module("litl.core.budget")
+    observers = importlib.import_module("litl.core.observers")
+    config = config if config is not None else BudgetConfig(max_steps=6)
+    clock = clock if clock is not None else FakeClock()
+    trace: list[str] = []
+    source = (MockTrainableSource if trainable else MockSource)(trace, clock)
+    learner = MockLearner(trace, clock)
+    signal = MockSignal(trace)
+    optimizer = MockOptimizer(trace, update=update, crash_at=crash_at)
+    store = TracedStore(root / "store", trace)
+    if not store.has_id("seed"):
+        ExampleStore.put_batch(store, (_example(),))
+    budget = budgets.ComputeBudgetTracker(config, clock=clock)
+    recorder = RecordingObserver(trace)
+    jsonl = observers.JsonlObserver(root, sample_log_every=sample_every)
+    recipe = RecipeConfig(
+        name="step-six-test",
+        loop=LoopConfig(
+            batch_size=2,
+            probe_steps=2,
+            checkpoint_every=checkpoint_every,
+            sample_log_every=sample_every,
+            seed=17,
+        ),
+        budget=config,
+        source=SlotConfig(type="mock-source"),
+        learner=SlotConfig(type="mock-learner"),
+        signal=SlotConfig(type="mock-signal"),
+        optimizer=SlotConfig(type="mock-optimizer"),
+    )
+    driver = loop.LoopDriver(
+        recipe=recipe,
+        source=source,
+        learner=learner,
+        signal=signal,
+        optimizer=optimizer,
+        store=store,
+        cache=ContentAddressedCache(root / "cache"),
+        budget=budget,
+        run_dir=root,
+        observers=(jsonl, recorder, *extra_observers),
+        eval_batches={"fixed": (_example("fixed"),)},
+        clock=clock,
+    )
+    return Harness(
+        driver,
+        source,
+        learner,
+        signal,
+        optimizer,
+        store,
+        budget,
+        recorder,
+        trace,
+        root,
+        jsonl,
+    )
+
+
+def _store_contents(store: ExampleStore) -> str:
+    ids = sorted(store.state_dict()["ids"])
+    # Test inspection explicitly bypasses the driver-only spy, not its storage.
+    examples = ExampleStore.get_by_ids(store, ids)
+    return dumps_plain([asdict(item) for item in examples], canonical=True)
+
+
+def _step_lines(root: Path) -> list[bytes]:
+    return [
+        line
+        for line in (root / "events.jsonl").read_bytes().splitlines()
+        if json.loads(line)["event_type"] == "step"
+    ]
+
+
+def test_six_step_order_ownership_accounting_and_atomic_checkpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = _harness(tmp_path)
+    replacements = _watch_replaces(monkeypatch)
+    manifest = {"name": "ownership", "seed": 17, "nested": {"values": [1, 2]}}
+    original = deepcopy(manifest)
+    summary = harness.driver.run(manifest=manifest)
+    per_step = [
+        "ask",
+        "get_by_ids",
+        "generate",
+        "put_batch",
+        "probe",
+        "compute",
+        "tell",
+        "get_by_ids",
+        "update_weights",
+        "on_step",
+    ]
+    assert harness.trace == ["on_run_start", *(per_step * 6), "on_run_end"]
+    assert manifest == original
+    assert harness.observer.starts == [manifest]
+    assert harness.observer.ends == [asdict(summary)]
+    assert summary.completed_steps == 6
+    assert summary.stop_reason == harness.budget.exhaustion_reason()
+    assert summary.total_flops == 360.0
+    assert summary.source_gen_flops == 72.0
+    assert summary.source_train_flops == 108.0
+    assert summary.learner_flops == 180.0
+    assert summary.generated_tokens == 48
+    assert summary.learner_steps == 12
+    assert summary.wall_clock_seconds == 6.0
+    assert summary.last_checkpoint == tmp_path / "checkpoints" / "step_000006"
+    assert isinstance(harness.source, MockTrainableSource)
+    assert isinstance(harness.source, TrainableSource)
+    assert len(harness.store) == 13
+    for step, (call, tell, event, update) in enumerate(
+        zip(
+            harness.learner.calls,
+            harness.optimizer.tells,
+            harness.observer.events,
+            harness.source.updates,
+            strict=True,
+        )
+    ):
+        spec, ids, signal = tell
+        assert harness.optimizer.contexts[step].step == step
+        assert harness.signal.contexts[step] == harness.optimizer.contexts[step]
+        assert call["examples"] == harness.source.generated[step]
+        assert call["steps"] == 2
+        assert call["request"] == harness.signal.artifact_request()
+        assert call["eval_batches"]["fixed"] == (_example("fixed"),)
+        assert (
+            tuple(item.id for item in call["eval_batches"]["buffer"])
+            == spec.eval_example_ids
+        )
+        assert harness.store.lookups[2 * step] == spec.eval_example_ids
+        assert harness.store.lookups[2 * step + 1] == tuple(reversed(ids))
+        assert tuple(item.id for item in update.examples) == tuple(reversed(ids))
+        assert update.advantages == (signal.value, -2 * signal.value)
+        assert update.metadata == {"spec": spec.id}
+        assert event.step == step and event.spec_id == spec.id
+        assert event.generated_ids == ids and event.signal == signal
+        assert (
+            event.source_gen_flops,
+            event.source_train_flops,
+            event.learner_flops,
+        ) == (12.0, 18.0, 30.0)
+        assert (event.generated_tokens, event.learner_steps) == (8, 2)
+    checkpoints = [
+        (src, dst) for src, dst in replacements if dst.name.startswith("step_")
+    ]
+    assert [dst.name for _, dst in checkpoints] == ["step_000003", "step_000006"]
+    assert all(src.name.endswith(".tmp") for src, _ in checkpoints)
+    for _, checkpoint in checkpoints:
+        state = json.loads((checkpoint / "state.json").read_text())
+        assert isinstance(state["trajectory_key"], str) and state["trajectory_key"]
+    assert len(_sample_rows(tmp_path)) == 12
+    _assert_no_tmp(tmp_path)
+
+
+def test_run_summary_is_frozen_dataclass_with_public_fields(tmp_path: Path) -> None:
+    loop = importlib.import_module("litl.core.loop")
+    harness = _harness(tmp_path, config=BudgetConfig(max_steps=1))
+    summary = harness.driver.run()
+    assert isinstance(summary, loop.RunSummary) and is_dataclass(type(summary))
+    assert {field.name for field in fields(summary)} == {
+        "completed_steps",
+        "stop_reason",
+        "total_flops",
+        "source_gen_flops",
+        "source_train_flops",
+        "learner_flops",
+        "generated_tokens",
+        "learner_steps",
+        "wall_clock_seconds",
+        "last_checkpoint",
+    }
+    assert summary.last_checkpoint is None
+    with pytest.raises(FrozenInstanceError):
+        summary.completed_steps = 99
+
+
+@pytest.mark.parametrize("trainable", [True, False])
+def test_no_directive_skips_update_and_reports_zero_training(
+    tmp_path: Path, trainable: bool
+) -> None:
+    harness = _harness(
+        tmp_path, trainable=trainable, update=False, config=BudgetConfig(max_steps=2)
+    )
+    summary = harness.driver.run()
+    assert "update_weights" not in harness.trace
+    assert (
+        harness.source.weights.tobytes()
+        == np.array([0.25, -0.5], dtype=np.float64).tobytes()
+    )
+    assert summary.source_train_flops == 0.0
+    assert summary.total_flops == 84.0
+    assert len(harness.store.lookups) == 2  # Evaluation resolution only.
+    assert all(event.source_train_flops == 0.0 for event in harness.observer.events)
+    assert all(row["source_train_flops"] == 0.0 for row in _events(tmp_path))
+
+
+def test_directive_to_nontrainable_source_fails_and_ends_observers(
+    tmp_path: Path,
+) -> None:
+    harness = _harness(tmp_path, trainable=False)
+    assert not isinstance(harness.source, TrainableSource)
+    with pytest.raises(
+        CapabilityMismatchError, match="(?i)(trainable|capabilit|update)"
+    ):
+        harness.driver.run(manifest={"test": "bad-directive"})
+    assert len(harness.observer.starts) == len(harness.observer.ends) == 1
+    assert harness.observer.events == []
+
+
+@pytest.mark.parametrize(
+    "config,steps,total",
+    [
+        (BudgetConfig(max_total_flops=125.0), 3, 180.0),
+        (BudgetConfig(max_total_flops=120.0), 2, 120.0),
+        (BudgetConfig(max_wall_clock_seconds=2.5), 3, 180.0),
+    ],
+)
+def test_loop_budget_stops_exactly_at_crossing(
+    tmp_path: Path, config: BudgetConfig, steps: int, total: float
+) -> None:
+    harness = _harness(tmp_path, config=config)
+    summary = harness.driver.run()
+    assert summary.completed_steps == steps
+    assert summary.total_flops == total
+    assert summary.stop_reason == harness.budget.exhaustion_reason()
+    assert len(harness.source.generated) == len(harness.observer.events) == steps
+
+
+@pytest.mark.parametrize("slot", ["generation", "training", "learner"])
+@pytest.mark.parametrize("capped", [False, True])
+def test_loop_unknown_flops_are_null_or_loud_failure(
+    tmp_path: Path, slot: str, capped: bool
+) -> None:
+    config = (
+        BudgetConfig(max_total_flops=100.0) if capped else BudgetConfig(max_steps=2)
+    )
+    harness = _harness(tmp_path, config=config)
+    assert isinstance(harness.source, MockTrainableSource)
+    if slot == "generation":
+        harness.source.flops = None
+        event_field = "source_gen_flops"
+    elif slot == "training":
+        harness.source.update_flops = None
+        event_field = "source_train_flops"
+    else:
+        harness.learner.flops = None
+        event_field = "learner_flops"
+    if capped:
+        with pytest.raises(RecipeValidationError, match="(?i)(flops|unknown)"):
+            harness.driver.run()
+    else:
+        summary = harness.driver.run()
+        assert summary.completed_steps == 2
+        assert summary.total_flops is None
+        assert getattr(summary, event_field) is None
+        assert len(_events(tmp_path)) == 2
+        assert all(row[event_field] is None for row in _events(tmp_path))
+    assert len(harness.observer.ends) == 1
+
+
+@pytest.mark.parametrize("stage", ["ask", "probe", "compute", "tell", "on_step"])
+def test_on_run_end_finally_on_step_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    harness = _harness(tmp_path)
+    targets = {
+        "ask": harness.optimizer,
+        "probe": harness.learner,
+        "compute": harness.signal,
+        "tell": harness.optimizer,
+        "on_step": harness.observer,
+    }
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise InjectedCrash(f"failure in {stage}")
+
+    monkeypatch.setattr(targets[stage], stage, fail)
+    with pytest.raises(InjectedCrash, match=stage):
+        harness.driver.run()
+    assert len(harness.observer.starts) == len(harness.observer.ends) == 1
+    assert harness.trace[-1] == "on_run_end"
+
+
+@pytest.mark.usefixtures("deterministic_cpu")
+def test_extra_observer_cannot_change_training_or_examples(tmp_path: Path) -> None:
+    baseline = _harness(tmp_path / "baseline")
+    _seed_rng(123)
+    baseline.driver.run()
+    extra = RecordingObserver([])
+    observed = _harness(tmp_path / "observed", extra_observers=(extra,))
+    _seed_rng(123)
+    observed.driver.run()
+    assert observed.source.weights.tobytes() == baseline.source.weights.tobytes()
+    assert observed.learner.weights.tobytes() == baseline.learner.weights.tobytes()
+    assert observed.signal.results == baseline.signal.results
+    assert observed.source.generated == baseline.source.generated
+    assert observed.optimizer.state_dict() == baseline.optimizer.state_dict()
+    assert _store_contents(observed.store) == _store_contents(baseline.store)
+    assert _step_lines(observed.root) == _step_lines(baseline.root)
+    assert extra.events == observed.observer.events
+    assert len(extra.starts) == len(extra.ends) == 1
+
+
+@pytest.mark.usefixtures("deterministic_cpu")
+@pytest.mark.parametrize(
+    "crash_at", [3, 4], ids=["checkpoint-interrupt", "unclean-future-step"]
+)
+def test_bit_exact_cpu_checkpoint_resume_and_rewind(
+    tmp_path: Path, crash_at: int
+) -> None:
+    reference = _harness(tmp_path / "reference")
+    _seed_rng(391)
+    reference_summary = reference.driver.run(manifest={"seed": 17})
+    interrupted = _harness(tmp_path / "resumed", crash_at=crash_at)
+    _seed_rng(391)
+    with pytest.raises(InjectedCrash, match=f"step {crash_at}"):
+        interrupted.driver.run(manifest={"seed": 17})
+    checkpoint = interrupted.root / "checkpoints" / "step_000003"
+    assert checkpoint.is_dir()
+    assert not (interrupted.root / "checkpoints" / "step_000006").exists()
+    assert len(_step_lines(interrupted.root)) == crash_at
+    assert len(_sample_rows(interrupted.root)) == 2 * crash_at
+    saved = json.loads((checkpoint / "state.json").read_text())
+    assert saved["completed_steps"] == 3
+    reference_saved = json.loads(
+        (reference.root / "checkpoints" / "step_000003" / "state.json").read_text()
+    )
+    assert saved["trajectory_key"] == reference_saved["trajectory_key"]
+    # New slot objects and a different time/RNG origin rule out in-memory restore.
+    resumed = _harness(interrupted.root, clock=FakeClock(90_000.0))
+    _seed_rng(999)
+    summary = resumed.driver.run(resume_from=checkpoint, manifest={"seed": 17})
+    assert [ctx.step for ctx in resumed.optimizer.contexts] == [3, 4, 5]
+    assert isinstance(resumed.source, MockTrainableSource)
+    assert resumed.source.restores == resumed.source.snapshot_restores == 1
+    assert resumed.learner.restores == resumed.optimizer.restores == 1
+    assert resumed.source.weights.tobytes() == reference.source.weights.tobytes()
+    assert resumed.learner.weights.tobytes() == reference.learner.weights.tobytes()
+    assert resumed.source.state_dict() == reference.source.state_dict()
+    assert dumps_plain(resumed.optimizer.state_dict(), canonical=True) == dumps_plain(
+        reference.optimizer.state_dict(), canonical=True
+    )
+    assert _store_contents(resumed.store) == _store_contents(reference.store)
+    assert len(resumed.store) == len(reference.store) == 13
+    assert _step_lines(resumed.root) == _step_lines(reference.root)
+    assert [
+        row["step"] for row in _events(resumed.root) if row["event_type"] == "step"
+    ] == list(range(6))
+    assert dumps_plain(_sample_rows(resumed.root), canonical=True) == dumps_plain(
+        _sample_rows(reference.root), canonical=True
+    )
+    assert asdict(summary) | {"last_checkpoint": None} == asdict(reference_summary) | {
+        "last_checkpoint": None
+    }
+    assert summary.last_checkpoint == resumed.root / "checkpoints" / "step_000006"
+    final = json.loads((summary.last_checkpoint / "state.json").read_text())
+    reference_final = json.loads(
+        (reference_summary.last_checkpoint / "state.json").read_text()
+    )
+    assert final["trajectory_key"] == reference_final["trajectory_key"]
+    _assert_no_tmp(resumed.root)
+
+
+@pytest.mark.parametrize("interval", [None, 2])
+def test_driver_calls_sample_logging_only_when_due(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interval: int | None
+) -> None:
+    harness = _harness(tmp_path, sample_every=interval)
+    calls: list[tuple[int, tuple[Example, ...], SignalResult]] = []
+    real_record = harness.jsonl.record_samples
+
+    def record(step: int, examples: Sequence[Example], signal: SignalResult) -> None:
+        calls.append((step, tuple(examples), signal))
+        real_record(step, examples, signal)
+
+    monkeypatch.setattr(harness.jsonl, "record_samples", record)
+    harness.driver.run()
+    due_steps = [] if interval is None else [1, 3, 5]
+    assert [step for step, _, _ in calls] == due_steps
+    for step, examples, signal in calls:
+        assert examples == harness.source.generated[step]
+        assert signal == harness.signal.results[step]
+    if interval is None:
+        assert not (tmp_path / "samples.parquet").exists()
+    else:
+        assert [row["step"] for row in _sample_rows(tmp_path)] == [1, 1, 3, 3, 5, 5]
+
+
+@pytest.mark.parametrize(
+    "deterministic,present", [(True, True), (True, False), (False, True)]
+)
+def test_generation_cache_requires_determinism_and_live_store_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deterministic: bool, present: bool
+) -> None:
+    harness = _harness(tmp_path, update=False, config=BudgetConfig(max_steps=1))
+    cached_examples = tuple(
+        Example(f"cached-{i}", {"features": [0.25, 0.5]}, Provenance("cached", 17))
+        for i in range(2)
+    )
+    cached_ids = tuple(item.id for item in cached_examples)
+    if present:
+        ExampleStore.put_batch(harness.store, cached_examples)
+    cached = CachedGeneration(cached_ids, generated_tokens=8, flops=12.0)
+    lookups: list[str] = []
+
+    def get_generation(
+        self: ContentAddressedCache, key: str, *, is_deterministic: bool = True
+    ) -> CachedGeneration | None:
+        lookups.append(key)
+        return cached if is_deterministic else None
+
+    monkeypatch.setattr(ContentAddressedCache, "get_generation", get_generation)
+    if not deterministic:
+        monkeypatch.setattr(harness.source, "is_deterministic", False, raising=False)
+    # The True branch deliberately leaves the optional plugin flag absent.
+    harness.driver.run()
+    if deterministic and present:
+        assert lookups
+        assert harness.source.generated == []
+        assert harness.learner.calls[0]["examples"] == cached_examples
+        assert harness.observer.events[0].generated_ids == cached_ids
+        assert len(harness.store) == 3  # Cache hits must not reinsert existing IDs.
+    else:
+        assert len(harness.source.generated) == 1
+        assert harness.learner.calls[0]["examples"] == harness.source.generated[0]
+        assert harness.observer.events[0].generated_ids != cached_ids
+
+
+@pytest.mark.usefixtures("deterministic_cpu")
+def test_source_updates_invalidate_shared_cache_with_stateless_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class SnapshotOnlySource(MockTrainableSource):
+        def generate(self, spec: GenerationSpec, *, seed: int) -> GenerationResult:
+            _assert_driver_caller()
+            self.trace.append("generate")
+            self.clock.advance(0.125)
+            examples = tuple(
+                Example(
+                    f"{spec.id}-{self.weights.tobytes().hex()}-{i}",
+                    {"features": self.weights.tolist()},
+                    Provenance("mock", seed),
+                )
+                for i in range(spec.n)
+            )
+            # Cursor/state_dict stay unchanged; weights live only in snapshots.
+            self.generated.append(examples)
+            return GenerationResult(examples, generated_tokens=8, flops=12.0)
+
+    class StatelessLearner(MockLearner):
+        mode: ClassVar[ProbeMode] = ProbeMode.STATELESS
+
+        def probe(
+            self,
+            examples: tuple[Example, ...],
+            *,
+            eval_batches: dict[str, tuple[Example, ...]],
+            request: ArtifactRequest,
+            steps: int,
+            seed: int,
+        ) -> ProbeArtifacts:
+            self.trace.append("probe")
+            self.clock.advance(0.5)
+            return ProbeArtifacts(
+                train_loss_curve=(2.0, 1.0), flops=30.0, learner_steps=steps
+            )
+
+    def configure(harness: Harness, shared: Harness | None = None) -> None:
+        harness.source = SnapshotOnlySource(harness.trace, harness.source.clock)
+        harness.learner = StatelessLearner(harness.trace, harness.learner.clock)
+        harness.driver.source = harness.source
+        harness.driver.learner = harness.learner
+        if shared is not None:
+            harness.store = TracedStore(shared.store.root_dir, harness.trace)
+            harness.driver.store = harness.store
+            harness.driver.cache = ContentAddressedCache(shared.driver.cache.root_dir)
+
+    lookups: list[tuple[str, CachedGeneration | None]] = []
+    real_get = ContentAddressedCache.get_generation
+
+    def get_generation(
+        self: ContentAddressedCache, key: str, *, is_deterministic: bool = True
+    ) -> CachedGeneration | None:
+        cached = real_get(self, key, is_deterministic=is_deterministic)
+        lookups.append((key, cached))
+        return cached
+
+    monkeypatch.setattr(ContentAddressedCache, "get_generation", get_generation)
+    baseline = _harness(
+        tmp_path / "baseline", update=False, config=BudgetConfig(max_steps=2)
+    )
+    configure(baseline)
+    baseline.driver.run()
+    baseline_keys = [key for key, _ in lookups]
+    assert len(baseline_keys) == 2
+    assert baseline.driver.source_trajectory_key is None
+    assert baseline.driver.trajectory_key is None
+
+    trained = _harness(
+        tmp_path / "trained",
+        config=BudgetConfig(max_steps=2),
+        checkpoint_every=1,
+        crash_at=1,
+    )
+    configure(trained, shared=baseline)
+    with pytest.raises(InjectedCrash, match="step 1"):
+        trained.driver.run()
+    assert lookups[-1][0] == baseline_keys[0]
+    assert lookups[-1][1] is not None  # Real cache reuse before the first update.
+    assert trained.source.generated == []
+    assert trained.source.state_dict() == baseline.source.state_dict()
+    assert trained.source.weights.tobytes() != baseline.source.weights.tobytes()
+    checkpoint = trained.root / "checkpoints" / "step_000001"
+    saved = json.loads((checkpoint / "state.json").read_text())
+    source_key = trained.driver.source_trajectory_key
+    assert isinstance(source_key, str) and source_key
+    assert saved["source_trajectory_key"] == source_key
+    assert saved["trajectory_key"] is None
+
+    resumed = _harness(
+        trained.root, config=BudgetConfig(max_steps=2), checkpoint_every=1
+    )
+    configure(resumed, shared=baseline)
+    assert resumed.driver.cache is not trained.driver.cache
+    assert resumed.driver.cache.root_dir == trained.driver.cache.root_dir
+    # Stale examples are live, ruling out a miss caused by missing store IDs.
+    assert all(resumed.store.has_id(item.id) for item in baseline.source.generated[1])
+    real_ask = resumed.optimizer.ask
+    restored_keys: list[str] = []
+
+    def ask(ctx: LoopContext) -> GenerationSpec:
+        assert resumed.driver.source_trajectory_key == source_key
+        assert resumed.driver.trajectory_key is None
+        restored_keys.append(resumed.driver.source_trajectory_key)
+        return real_ask(ctx)
+
+    monkeypatch.setattr(resumed.optimizer, "ask", ask)
+    summary = resumed.driver.run(resume_from=checkpoint)
+    assert restored_keys == [source_key]
+    assert len(lookups) == 4
+    assert lookups[-1][0] != baseline_keys[1]
+    assert lookups[-1][1] is None
+    assert len(resumed.source.generated) == 1
+    assert resumed.source.generated[0] != baseline.source.generated[1]
+    assert resumed.driver.source_trajectory_key != source_key
+    assert summary.last_checkpoint is not None
+    final = json.loads((summary.last_checkpoint / "state.json").read_text())
+    assert final["source_trajectory_key"] == resumed.driver.source_trajectory_key
+    _assert_no_tmp(trained.root)
+
+
+@pytest.mark.parametrize("invalid_key", [7, ["invalid"]])
+def test_resume_rejects_invalid_source_trajectory_key(
+    tmp_path: Path, invalid_key: Any
+) -> None:
+    harness = _harness(tmp_path, config=BudgetConfig(max_steps=1), checkpoint_every=1)
+    summary = harness.driver.run()
+    checkpoint = summary.last_checkpoint
+    assert checkpoint is not None
+    state_path = checkpoint / "state.json"
+    state = json.loads(state_path.read_text())
+    state["source_trajectory_key"] = invalid_key
+    state_path.write_text(json.dumps(state))
+    resumed = _harness(tmp_path, config=BudgetConfig(max_steps=2))
+    with pytest.raises(ValueError, match="source_trajectory_key"):
+        resumed.driver.run(resume_from=checkpoint)
+    assert resumed.source.restores == resumed.learner.restores == 0
+
+
+@pytest.mark.parametrize(
+    "mode,deterministic",
+    [
+        (ProbeMode.STATELESS, True),
+        (ProbeMode.STATELESS, False),
+        (ProbeMode.STATEFUL, True),
+    ],
+)
+def test_probe_cache_only_shortcuts_deterministic_stateless_learners(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: ProbeMode,
+    deterministic: bool,
+) -> None:
+    harness = _harness(tmp_path, update=False, config=BudgetConfig(max_steps=1))
+    cached = ProbeArtifacts(train_loss_curve=(4.0, 3.0), flops=30.0, learner_steps=2)
+    lookups: list[str] = []
+
+    def get_probe(
+        self: ContentAddressedCache, key: str, *, is_deterministic: bool = True
+    ) -> ProbeArtifacts | None:
+        lookups.append(key)
+        return cached if is_deterministic else None
+
+    monkeypatch.setattr(ContentAddressedCache, "get_probe", get_probe)
+    monkeypatch.setattr(MockLearner, "mode", mode)
+    if not deterministic:
+        monkeypatch.setattr(harness.learner, "is_deterministic", False, raising=False)
+    harness.driver.run()
+    if mode == ProbeMode.STATELESS and deterministic:
+        assert lookups
+        assert harness.learner.calls == []
+        assert harness.signal.results[0].value == -1.0
+    else:
+        assert len(harness.learner.calls) == 1
+        assert harness.signal.results[0].value != -1.0
+
+
+def test_stateful_trajectory_chains_every_step_and_is_checkpointed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = importlib.import_module("litl.core.loop")
+    cache_module = importlib.import_module("litl.core.cache")
+    harness = _harness(tmp_path)
+    source_config_hash = loop._hash(
+        harness.driver.recipe.source.model_dump(mode="json")
+    )
+    original = cache_module.chain_trajectory_key
+    calls: dict[str, list[tuple[str | None, str]]] = {
+        "trajectory_key": [],
+        "source_trajectory_key": [],
+    }
+
+    def chain(prev_key: str | None, **kwargs: Any) -> str:
+        key: str = original(prev_key, **kwargs)
+        field = (
+            "source_trajectory_key"
+            if kwargs["learner_config_hash"] == source_config_hash
+            else "trajectory_key"
+        )
+        calls[field].append((prev_key, key))
+        return key
+
+    monkeypatch.setattr(cache_module, "chain_trajectory_key", chain)
+    for name, value in tuple(vars(loop).items()):
+        if value is original:
+            monkeypatch.setattr(loop, name, chain)
+    harness.driver.run()
+    for field, chain_calls in calls.items():
+        assert len(chain_calls) == 6
+        assert len({key for _, key in chain_calls}) == 6
+        assert chain_calls[0][0] is None
+        for index in range(1, 6):
+            assert chain_calls[index][0] == chain_calls[index - 1][1]
+        for completed in (3, 6):
+            checkpoint = (
+                tmp_path / "checkpoints" / f"step_{completed:06d}" / "state.json"
+            )
+            assert (
+                json.loads(checkpoint.read_text())[field]
+                == chain_calls[completed - 1][1]
+            )
+
+
+def test_failed_snapshot_cleans_staging_and_ends_observers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = _harness(tmp_path)
+
+    def fail_snapshot(output_dir: Path) -> CheckpointRef:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "partial.bin").write_bytes(b"incomplete")
+        raise InjectedCrash("source snapshot failed")
+
+    monkeypatch.setattr(harness.source, "snapshot", fail_snapshot)
+    with pytest.raises(InjectedCrash, match="snapshot"):
+        harness.driver.run()
+    assert not (tmp_path / "checkpoints" / "step_000003").exists()
+    assert len(harness.observer.ends) == 1
+    _assert_no_tmp(tmp_path)
+
+
+@pytest.mark.parametrize("missing_from", ["evaluation", "directive"])
+def test_missing_store_ids_fail_loudly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_from: str
+) -> None:
+    harness = _harness(tmp_path)
+    if missing_from == "evaluation":
+        harness.optimizer.buffer = ("missing",)
+    else:
+
+        def tell(
+            spec: GenerationSpec, generated_ids: tuple[str, ...], signal: SignalResult
+        ) -> UpdateDirective:
+            return UpdateDirective(("missing",), (1.0,))
+
+        monkeypatch.setattr(harness.optimizer, "tell", tell)
+    with pytest.raises(KeyError, match="missing"):
+        harness.driver.run()
+    assert "update_weights" not in harness.trace
+    assert len(harness.observer.ends) == 1
+
+
+@pytest.mark.parametrize(
+    "module", ["litl.core.budget", "litl.core.observers", "litl.core.loop"]
+)
+def test_fresh_import_does_not_import_torch(module: str) -> None:
+    # Deliberately fail here for absent modules, rather than hide a subprocess error.
+    importlib.import_module(module)
+    script = f"""
+import importlib
+import importlib.abc
+import sys
+
+class NoTorch(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'torch' or fullname.startswith('torch.'):
+            raise AssertionError('Core import attempted to import ' + fullname)
+        return None
+
+sys.meta_path.insert(0, NoTorch())
+importlib.import_module({module!r})
+assert not any(name == 'torch' or name.startswith('torch.') for name in sys.modules)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

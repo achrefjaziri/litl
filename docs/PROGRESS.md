@@ -20,8 +20,13 @@ Only verified work is complete. Step 0 was verified with `uv sync --all-groups &
   - Atomic Parquet shards and checkpoint-restorable indexes share a strict plain/NumPy JSON codec with persistent LRU caching; verified exact array bits, ID-only generations, hook/prefix invalidation, deterministic bypass, and no pickle or torch imports. Added `pyarrow-stubs` after strict mypy required it.
   - `make check` passed (Ruff lint/format, strict mypy, 464 tests); `uv run pytest tests/unit/test_store_cache.py -v` passed all 50 unchanged Pass A cases. Additional temporary-directory checks verified replacement caps and failed-write cleanup.
   - NumPy scalar codec amendment verified: dtype/raw-byte encoding preserves scalar types and bits through store/cache round-trips, including signed zero and NaN payloads; malformed byte lengths and object-containing dtypes fail loudly. `make check` passed (473 tests), and the store/cache suite passed all 59 cases; the original 50 acceptance tests are unchanged.
-- [ ] Step 6 — Compute budget, JsonlObserver, loop driver, and atomic checkpoints.
-- [ ] Step 7 — LocalExecutor, reproducibility manifest, and CLI smoke.
+- [x] Step 6 — Compute budget, JsonlObserver, loop driver, and atomic checkpoints (verified).
+  - Nullable FLOPs accounting, driver-owned slot/cache flow, flushed JSONL and atomic Parquet telemetry, and atomic checkpoints using the shared plain-value codec. Verified RNG-last, bit-exact CPU resume and crash rewind, observer non-interference, failed-snapshot cleanup, and imports without torch.
+  - `make check` passed (Ruff lint/format, strict mypy, 568 tests); `uv run pytest tests/unit/test_loop.py -v` passed all 95 unchanged Pass A cases. No test files modified.
+  - Hardening verified: source-update trajectory keys invalidate shared generation caches independently of learner mode and survive checkpoint resume; malformed keys fail loudly. Unknown FLOPs under a cap are rejected before mutating budget counters. `make check` passed (571 tests), and the Step 6 suite passed all 98 cases.
+- [x] Step 7 — LocalExecutor, reproducibility manifest, and CLI smoke (verified).
+  - Synchronous Future execution, atomic manifests with git state and unloaded entry-point metadata, and lazy argparse search with typed plugin construction, built-in telemetry, and checkpoint/run-directory resume. Non-finite recipe values fail before manifest replacement.
+  - `uv sync --all-groups` installed the console script; `make check` passed (Ruff lint/format, strict mypy, 600 tests), `uv run litl --help` succeeded, and `uv run pytest tests/smoke/test_cli.py -v` passed all 29 unchanged Pass A cases. Console/module help measured about 0.09 seconds; fresh imports load neither torch nor pyarrow. No test files modified.
 - [ ] Step 8 — HFSource and unbiased log-probability recomputation.
 - [ ] Step 9 — HFLearner and second-order hook isolation with explicit graph cleanup.
 - [ ] Step 10 — EpiplexitySignal and ReinforceOptimizer; mandatory upstream-default verification first.
