@@ -2,10 +2,16 @@
 
 Records are shallowly frozen; consumers must treat nested payloads as read-only.
 Boundaries accept plain Python, NumPy, or Pydantic values, never framework tensors.
-For persistence, convert Pydantic models to plain values supported by the codec.
-Control state from state_dict() must be a plain, JSON-safe mapping (NumPy and
-other supported values are tagged by dumps_plain). Framework weights belong in
-snapshot()/restore() files, not control state. Learner has no state_dict method.
+Persisted payloads, control state, and hook results must round-trip through
+dumps_plain/loads_plain: convert Pydantic models to plain containers, avoid
+object-containing NumPy dtypes (arrays and scalars), and define persisted enums
+in importable modules, not __main__. Framework weights belong in snapshot()/restore()
+files; state_dict()/load_state_dict() own plain control state. Learner has no
+state_dict method.
+
+For mypy --strict, annotate plugin class metadata explicitly:
+    capabilities: ClassVar[frozenset[Capability]]
+    config_schema: ClassVar[type[BaseModel]]
 
 Optional class flags are deliberately absent from protocols. Callers use
 getattr(plugin, "is_deterministic", True), getattr(plugin, "cache_version", "1"),
@@ -406,7 +412,7 @@ class Source(Protocol):
     def state_dict(self) -> dict[str, Any]:
         """Return plain, JSON-safe control state sufficient to resume generation.
 
-        Use codec-supported detached values; keep framework weights in snapshots.
+        Values must round-trip through dumps_plain/loads_plain; keep weights on disk.
         The driver serializes this mapping separately from TrainableSource.snapshot().
         """
         ...
@@ -424,8 +430,10 @@ class Source(Protocol):
 class TrainableSource(Source, Protocol):
     """Source with driver-owned update calls and on-disk weight snapshots.
 
-    Declare TRAINABLE in capabilities. Snapshot/restore covers framework weights
-    and any backend state needed to reproduce subsequent updates.
+    Declare TRAINABLE in capabilities. snapshot()/restore() own framework weights
+    and backend state on disk; state_dict()/load_state_dict() own plain control
+    state. LoopDriver and TrainableSourceContractTests restore control state
+    alongside the weight snapshot, loading control state first.
     """
 
     def update_weights(self, update: WeightUpdate) -> UpdateResult:
@@ -448,8 +456,9 @@ class TrainableSource(Source, Protocol):
     def restore(self, checkpoint: CheckpointRef) -> None:
         """Restore weights/backend state from a snapshot reference.
 
-        Fail loudly for missing or incompatible files. LoopDriver restores global
-        RNG streams after all slot restore calls and observer startup.
+        Control state is restored separately through load_state_dict(). Fail loudly
+        for missing or incompatible files. LoopDriver restores global RNG streams
+        after all slot restore calls and observer startup.
         """
         ...
 

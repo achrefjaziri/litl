@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,21 @@ __all__ = [
 ]
 
 
+def _assert_finite(value: Any, path: str) -> None:
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float at {path}: {value!r}")
+    elif isinstance(value, BaseModel):
+        _assert_finite(value.model_dump(mode="python"), path)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _assert_finite(key, f"{path} mapping key")
+            _assert_finite(item, f"{path}.{key}")
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for index, item in enumerate(value):
+            _assert_finite(item, f"{path}.{index}")
+
+
 class SlotConfig(BaseModel):
     """Frozen plugin selection and schema-specific parameter mapping.
 
@@ -39,19 +55,27 @@ class SlotConfig(BaseModel):
     type: str
     params: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_non_finite(cls, value: Any) -> Any:
+        """Reject non-finite floats even inside otherwise untyped params."""
+        _assert_finite(value, "slot")
+        return value
+
 
 class BudgetConfig(BaseModel):
     """Frozen stopping bounds: loop steps, FLOPs, and elapsed seconds.
 
-    At least one bound must be set and every supplied bound must be positive.
+    At least one bound must be set; supplied bounds must be positive and finite.
     None disables that bound. The driver stops after crossing a bound, so a
     single step can overshoot a FLOPs/time limit.
 
     Raises:
-        pydantic.ValidationError: Bounds are missing, nonpositive, or fields unknown.
+        pydantic.ValidationError: Bounds are missing, nonpositive, non-finite, or
+            fields are unknown. Recipe loaders wrap this in RecipeValidationError.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     max_steps: int | None = Field(default=None, gt=0)
     max_total_flops: float | None = Field(default=None, gt=0)
@@ -100,7 +124,10 @@ class RecipeConfig(BaseModel):
 
     Unknown fields are forbidden. Nested params and observer lists are shallowly
     mutable and should be treated as read-only after validation. Hashing includes
-    all resolved fields and defaults.
+    all fields and recipe defaults. ValidatedRecipe.resolved_recipe() also
+    includes the selected plugins' defaults. Non-finite floats are rejected
+    recursively, including slot params; load_recipe() and validate_recipe()
+    report these as RecipeValidationError before run output is written.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -117,17 +144,42 @@ class RecipeConfig(BaseModel):
     evaluator: SlotConfig | None = None
     observers: list[SlotConfig] = Field(default_factory=list)
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_non_finite(cls, value: Any) -> Any:
+        """Validate nested floats before serialization can mask invalid values."""
+        _assert_finite(value, "recipe")
+        return value
+
     def canonical_hash(self) -> str:
         """Return the SHA-256 hex digest of compact, sorted UTF-8 recipe JSON.
 
-        Includes resolved defaults, seed, and ordered observers; equivalent mapping
-        key order does not change the hash.
+        Includes seed and ordered observers; equivalent mapping key order does
+        not change the hash. Use ValidatedRecipe.resolved_recipe() to include
+        defaults supplied by the selected plugins.
         """
         canonical = json.dumps(
             self.model_dump(mode="json"),
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
+            allow_nan=False,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def resume_fingerprint(self) -> str:
+        """Hash the canonical recipe excluding only stopping-budget bounds.
+
+        Resolve plugin defaults before fingerprinting. Budget changes may resume
+        an existing trajectory; seed, slot, or plugin-parameter changes require
+        a new run. All other recipe fields remain part of its identity.
+        """
+        canonical = json.dumps(
+            self.model_dump(mode="json", exclude={"budget"}),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -135,6 +187,10 @@ class RecipeConfig(BaseModel):
 @dataclass(frozen=True)
 class ValidatedRecipe:
     """Recipe plus separately validated parameters for every configured slot.
+
+    recipe preserves the original parsed RecipeConfig, without plugin defaults
+    inserted. Call resolved_recipe() for schema-resolved defaults used by CLI
+    manifests, cache keys, and resume fingerprints.
 
     observer_params preserves recipe order, including repeated observer types;
     absent trainer/evaluator slots have None parameters. Frozen fields contain
@@ -150,6 +206,31 @@ class ValidatedRecipe:
     evaluator_params: BaseModel | None = None
     observer_params: tuple[BaseModel, ...] = ()
 
+    def resolved_recipe(self) -> RecipeConfig:
+        """Return a new frozen recipe containing every validated plugin default.
+
+        Replaces each configured slot's params with its validated schema's
+        model_dump(mode="json"), including defaults. The original recipe and
+        parameter models remain unchanged; observers retain configured order.
+        """
+        data = self.recipe.model_dump(mode="json")
+        for name, params in (
+            ("source", self.source_params),
+            ("learner", self.learner_params),
+            ("signal", self.signal_params),
+            ("optimizer", self.optimizer_params),
+            ("trainer", self.trainer_params),
+            ("evaluator", self.evaluator_params),
+        ):
+            if params is not None:
+                data[name]["params"] = params.model_dump(mode="json")
+        for slot, params in zip(data["observers"], self.observer_params, strict=True):
+            slot["params"] = params.model_dump(mode="json")
+        try:
+            return RecipeConfig.model_validate(data)
+        except ValidationError as exc:
+            raise RecipeValidationError(f"Invalid resolved recipe: {exc}") from exc
+
 
 def _validate_slot(
     slot: SlotConfig, kind: SlotKind, label: str, registry: PluginRegistry
@@ -158,7 +239,8 @@ def _validate_slot(
     schema: type[BaseModel] = plugin_cls.config_schema
     try:
         params = schema.model_validate(slot.params)
-    except ValidationError as exc:
+        _assert_finite(params, f"{label}.params")
+    except ValueError as exc:
         raise RecipeValidationError(
             f"Invalid {label}.params for plugin {slot.type!r}: {exc}"
         ) from exc
@@ -171,18 +253,26 @@ def validate_recipe(
     """Validate parameter schemas and class metadata without instantiating plugins.
 
     Checks required capability subsets and optional requires_stateful_probe.
+    Rejects non-finite floats recursively in the recipe and validated plugin
+    parameters, including defaults, before any run directory or manifest write.
     Registry discovery can import plugin classes; it does not construct them.
 
     Returns:
-        ValidatedRecipe with one parameter model per slot/observer.
+        ValidatedRecipe preserving recipe, with one parameter model per
+        slot/observer. Call resolved_recipe() to insert plugin defaults.
 
     Raises:
-        RecipeValidationError: Parameters or learner/signal mode are incompatible.
+        RecipeValidationError: Values are non-finite, parameters are invalid,
+            or learner/signal mode is incompatible.
         CapabilityMismatchError: Source capabilities omit optimizer requirements.
         PluginNotFoundError: A configured plugin is not registered.
         PluginConflictError: Discovery finds conflicting registrations.
         ImportError: A discovered plugin cannot import.
     """
+    try:
+        _assert_finite(recipe, "recipe")
+    except ValueError as exc:
+        raise RecipeValidationError(f"Invalid recipe: {exc}") from exc
     source_cls, source_params = _validate_slot(
         recipe.source, SlotKind.SOURCE, "source", registry
     )
@@ -303,11 +393,14 @@ def load_recipe(
         registry: Plugin class registry used for schema and compatibility checks.
 
     Returns:
-        Resolved recipe and validated per-plugin parameter models.
+        ValidatedRecipe whose recipe preserves the parsed input after overrides.
+        Call resolved_recipe() for schema-resolved plugin defaults.
 
     Raises:
         FileNotFoundError: The recipe file is missing.
-        RecipeValidationError: YAML, overrides, schemas, or compatibility are invalid.
+        RecipeValidationError: YAML, overrides, schemas, or compatibility are
+            invalid, including non-finite floats (.inf, -.inf, .nan) anywhere
+            in the recipe or validated plugin parameters.
         PluginNotFoundError: A configured plugin is unavailable.
         PluginConflictError: Entry-point discovery finds a duplicate.
         ImportError: A discovered plugin cannot import.

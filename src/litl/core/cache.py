@@ -2,10 +2,11 @@
 
 Successful reads/writes promote entries to most-recent position; eviction removes
 least-recent entries in persisted logical order, never filesystem/wall-clock order.
-Only entry bytes count toward the cap. Generation entries contain IDs/accounting,
-never payload copies; LoopDriver verifies IDs against the checkpoint-restored
-store view. Cache contents can outlive rollbacks; immutable store shards and
-trajectory-aware keys prevent stale reuse. Concurrent writers are unsupported.
+Only entry bytes count toward the cap. Generation entries contain IDs/accounting
+and source control state, never payload copies; LoopDriver verifies IDs against
+the checkpoint-restored store view and replays post_source_state on cache hits.
+Cache contents can outlive rollbacks; immutable store shards and trajectory-aware
+keys prevent stale reuse. Concurrent writers are unsupported.
 """
 
 import hashlib
@@ -29,16 +30,21 @@ __all__ = [
 
 @dataclass(frozen=True)
 class CachedGeneration:
-    """Generation accounting plus store IDs, never Example payloads.
+    """Generation accounting, store IDs, and post-generation source control state.
 
     IDs refer to a particular store view; the driver must confirm they still exist
     before reuse. FLOPs None means unknown, while 0.0 means known zero operations.
+    post_source_state holds the plain source.state_dict() after generation, allowing
+    LoopDriver to replay deterministic stateful source transitions on cache hits via
+    load_state_dict(), without duplicating Example payloads or framework weights.
+    None supports entries written before state replay existed.
     """
 
     example_ids: tuple[str, ...]
     generated_tokens: int = 0
     flops: float | None = None
     metrics: dict[str, float] = field(default_factory=dict)
+    post_source_state: dict[str, Any] | None = None
 
 
 def make_cache_key(
@@ -112,8 +118,17 @@ class ContentAddressedCache:
     fail loudly instead of silently turning into misses.
     """
 
-    def __init__(self, root_dir: Path, *, max_cache_gb: float = 10.0) -> None:
+    def __init__(
+        self,
+        root_dir: Path,
+        *,
+        max_cache_gb: float = 10.0,
+        initialize: bool = True,
+    ) -> None:
         """Create/open a cache and evict oldest entries to the configured byte cap.
+
+        initialize=False validates existing entries without creating directories
+        or evicting data, for resume preflight. Construct normally before cache use.
 
         Raises:
             ValueError: The cap is nonpositive/non-finite or index sizes/schema are
@@ -126,7 +141,8 @@ class ContentAddressedCache:
         whole = int(max_cache_gb)
         self.max_bytes = whole * 1024**3 + int((max_cache_gb - whole) * 1024**3)
         self.root_dir = Path(root_dir)
-        self.root_dir.mkdir(parents=True, exist_ok=True)
+        if initialize:
+            self.root_dir.mkdir(parents=True, exist_ok=True)
         self._index_path = self.root_dir / "index.json"
         self._entries: dict[str, int] = {}
         if self._index_path.exists():
@@ -157,7 +173,8 @@ class ContentAddressedCache:
                 if size != actual:
                     raise ValueError(f"Cache entry size mismatch: {name}")
                 self._entries[name] = size
-            self._evict_to_limit()
+            if initialize:
+                self._evict_to_limit()
 
     def total_bytes(self) -> int:
         """Return entry bytes, excluding the LRU index and temporary files."""
@@ -170,7 +187,7 @@ class ContentAddressedCache:
     def get_generation(
         self, key: str, *, is_deterministic: bool = True
     ) -> CachedGeneration | None:
-        """Read and promote an ID-only generation entry.
+        """Read and promote generation accounting, IDs, and source control state.
 
         Returns:
             Cached accounting, or None on a miss or is_deterministic=False.
@@ -188,7 +205,7 @@ class ContentAddressedCache:
     def put_generation(
         self, key: str, value: CachedGeneration, *, is_deterministic: bool = True
     ) -> None:
-        """Write ID-only accounting and promote it; bypass nondeterministic sources.
+        """Write accounting, IDs, and control state; bypass nondeterministic sources.
 
         Entries larger than the cap are not stored. Eviction uses logical LRU order;
         no Example payload may be duplicated in this cache.

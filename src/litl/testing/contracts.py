@@ -6,6 +6,15 @@ your chosen mixin; inherited test methods enforce contracts with assertions.
 Learner tests require the caller's deterministic_cpu fixture (pin Python/NumPy
 and any installed framework RNGs, CPU threads, and deterministic algorithms).
 
+Persisted example fields, source/optimizer control state, and hook results must
+round-trip through dumps_plain/loads_plain. Convert Pydantic models to plain
+containers, reject object-containing NumPy dtypes (arrays and scalars), and define
+persisted enums in importable modules, not __main__.
+
+For mypy --strict, annotate plugin class metadata explicitly:
+    capabilities: ClassVar[frozenset[Capability]]
+    config_schema: ClassVar[type[BaseModel]]
+
 Example:
     A ten-line source contract module, assuming your package supplies a source::
 
@@ -66,6 +75,7 @@ from litl.core.interfaces import (
     UpdateResult,
     WeightUpdate,
 )
+from litl.core.store import dumps_plain, loads_plain
 
 __all__ = [
     "LearnerContractTests",
@@ -87,12 +97,14 @@ def _assert_plain(value: Any) -> None:
         _assert_plain(value.value)
         return
     if isinstance(value, np.ndarray):
-        if value.dtype.hasobject:
-            for item in value.flat:
-                _assert_plain(item)
+        assert not value.dtype.hasobject, (
+            "Expected plain NumPy array without object references"
+        )
         return
     if isinstance(value, np.generic):
-        _assert_plain(value.item())
+        assert not value.dtype.hasobject, (
+            "Expected plain NumPy scalar without object references"
+        )
         return
     if isinstance(value, BaseModel):
         for item in value.__dict__.values():
@@ -154,6 +166,18 @@ def _assert_schema(plugin: object) -> None:
     assert isinstance(schema, type) and issubclass(schema, BaseModel), (
         "config_schema must be a BaseModel subclass on the plugin class"
     )
+
+
+def _assert_persistable(value: Any) -> None:
+    """Assert a persisted boundary survives the store/checkpoint codec exactly."""
+    _assert_plain(value)
+    try:
+        restored = loads_plain(dumps_plain(value))
+    except (TypeError, ValueError) as error:
+        raise AssertionError(
+            f"Persisted values must round-trip through the plain-value codec: {error}"
+        ) from error
+    _assert_equal(restored, value)
 
 
 def _assert_flops(value: float | None) -> None:
@@ -239,6 +263,9 @@ class SourceContractTests:
                 assert math.isfinite(params.top_p) and 0 < params.top_p <= 1
                 assert type(params.top_k) is int and params.top_k >= 0
             _assert_plain(example)
+            _assert_persistable(
+                (example.payload, example.metadata, provenance.metadata)
+            )
             for field in fields(example):
                 with pytest.raises(FrozenInstanceError):
                     setattr(example, field.name, getattr(example, field.name))
@@ -270,9 +297,9 @@ class SourceContractTests:
         """Assert control state remains detached before and after generation."""
         src = self.make_source()
         assert isinstance(src.state_dict(), dict)
-        _assert_plain(src.state_dict())
+        _assert_persistable(src.state_dict())
         src.generate(self.make_generation_spec(), seed=17)
-        _assert_plain(src.state_dict())
+        _assert_persistable(src.state_dict())
 
 
 class TrainableSourceContractTests(SourceContractTests):
@@ -280,7 +307,10 @@ class TrainableSourceContractTests(SourceContractTests):
 
     Return a fresh TrainableSource and override make_weight_update to provide a
     valid effective update for supplied examples. Inherited source tests still run;
-    framework tensors must stay within the plugin.
+    framework tensors must stay within the plugin. snapshot()/restore() own
+    on-disk weights, while state_dict()/load_state_dict() own plain control state.
+    Like LoopDriver, the checkpoint test loads control state before restoring
+    weights, then checks state equality and deterministic generation.
     """
 
     def make_source(self) -> TrainableSource:
@@ -309,10 +339,10 @@ class TrainableSourceContractTests(SourceContractTests):
         assert isinstance(result, UpdateResult)
         _assert_flops(result.flops)
         _assert_metrics(result.metrics)
-        _assert_plain(src.state_dict())
+        _assert_persistable(src.state_dict())
 
     def test_trainable_source_checkpoint(self, tmp_path: Path) -> None:
-        """Assert snapshot restoration recovers state and deterministic generation."""
+        """Restore control state and weights, then verify state and generation."""
         src = self.make_source()
         spec = self.make_generation_spec()
         state = deepcopy(src.state_dict())
@@ -320,6 +350,7 @@ class TrainableSourceContractTests(SourceContractTests):
         assert isinstance(checkpoint, CheckpointRef)
         expected = deepcopy(src.generate(spec, seed=17).examples)
         src.update_weights(self.make_weight_update(expected))
+        src.load_state_dict(deepcopy(state))
         src.restore(checkpoint)
         _assert_equal(src.state_dict(), state)
         if getattr(src, "is_deterministic", True):
@@ -330,16 +361,19 @@ class TrainableSourceContractTests(SourceContractTests):
 class LearnerContractTests:
     """Verify probes, state/reset behavior, snapshots, and observable hook isolation.
 
-    Override all factories/capture helpers below; provide deterministic_cpu in the
-    calling test suite. Isolation hooks must execute and return detached results;
-    failing hooks must raise Exception. Captures copy weights/gradients to plain
-    values. Comparisons restore the same checkpoint and require exact CPU bits.
+    Override required factories/capture helpers below; provide deterministic_cpu
+    in the calling test suite. Isolation hooks must execute and return detached
+    results; failing hooks must raise Exception. Captures copy weights/gradients to
+    plain values. Comparisons restore the same checkpoint and require exact CPU bits.
 
     Derivative hooks use torch.autograd.grad(..., create_graph=True), never
     backward(). Use retain_graph=True only for further derivatives, detach results,
     free graph references/probe tensors before probe() exits, and remove handles in
     finally, even on failure. These framework-independent assertions observe
     isolation; backend tests must verify graph release and dedicated generator use.
+    Optionally override capture_backend_rng_state() with detached plain/NumPy state
+    to enforce backend RNG preservation without importing that backend here.
+    Backend authors still own autograd graph-lifetime tests.
     """
 
     def make_learner(self) -> Learner:
@@ -406,6 +440,16 @@ class LearnerContractTests:
         """
         raise NotImplementedError
 
+    def capture_backend_rng_state(self) -> Any:
+        """Opt into backend RNG isolation with detached plain/NumPy state.
+
+        The default None opts out. Overrides return copies (for example bytes or
+        NumPy arrays), never raw framework tensors. The baseline and hooked probe
+        must each preserve this state bit-identically. Backend authors must still
+        test autograd graph lifetimes separately.
+        """
+        return None
+
     def _probe(
         self, learner: Learner, hooks: tuple[HookSpec, ...] = ()
     ) -> ProbeArtifacts:
@@ -448,6 +492,7 @@ class LearnerContractTests:
         assert type(result.learner_steps) is int and result.learner_steps == 2
         _assert_flops(result.flops)
         _assert_plain(result)
+        _assert_persistable(result.hook_results)
 
     def test_learner_stateless_reset(self) -> None:
         """Assert STATELESS probes repeat outputs and preserve initial weights."""
@@ -479,15 +524,23 @@ class LearnerContractTests:
         """Assert hooks preserve gradients, weights, losses, RNGs, and handles."""
         learner = self.make_learner()
         checkpoint = learner.snapshot(tmp_path)
+        backend_state = deepcopy(self.capture_backend_rng_state())
+        _assert_plain(backend_state)
         with _unchanged_rng():
             baseline = deepcopy(self._probe(learner))
+        if backend_state is not None:
+            _assert_equal(self.capture_backend_rng_state(), backend_state)
         gradients = deepcopy(self.capture_last_gradients(learner))
         weights = deepcopy(self.capture_learner_weights(learner))
         assert self.active_hook_count(learner) == 0, "Probe leaked hook handles"
         learner.restore(checkpoint)
         hook = self.make_isolation_hook()
+        backend_state = deepcopy(self.capture_backend_rng_state())
+        _assert_plain(backend_state)
         with _unchanged_rng():
             hooked = self._probe(learner, (hook,))
+        if backend_state is not None:
+            _assert_equal(self.capture_backend_rng_state(), backend_state)
         assert self.active_hook_count(learner) == 0, "Probe leaked hook handles"
         assert hook.name in hooked.hook_results, "Requested hook result is missing"
         _assert_equal(self.capture_last_gradients(learner), gradients)
@@ -496,6 +549,7 @@ class LearnerContractTests:
         _assert_equal(hooked.post_eval_losses, baseline.post_eval_losses)
         _assert_equal(hooked.train_loss_curve, baseline.train_loss_curve)
         _assert_plain(hooked)
+        _assert_persistable(hooked.hook_results)
 
     def test_learner_exceptional_cleanup(self) -> None:
         """Assert failing hooks propagate exceptions and leave no handles."""
@@ -651,7 +705,7 @@ class OptimizerContractTests:
         optimizer = self.make_optimizer()
         self._ask_tell(optimizer)
         state = deepcopy(optimizer.state_dict())
-        _assert_plain(state)
+        _assert_persistable(state)
         expected = deepcopy(self._ask_tell(optimizer))
         self._ask_tell(optimizer)
         optimizer.load_state_dict(deepcopy(state))

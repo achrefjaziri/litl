@@ -2,8 +2,10 @@
 
 import copy
 import dataclasses
+import hashlib
 import importlib
 import inspect
+import json
 import re
 import subprocess
 import sys
@@ -386,6 +388,11 @@ def test_optional_slots_and_observer_counts(
             PeriodicObserverParams(every=3),
         )[:observer_count]
     )
+    resolved = result.resolved_recipe()
+    assert resolved.trainer == result.recipe.trainer
+    assert resolved.evaluator == result.recipe.evaluator
+    assert len(resolved.observers) == observer_count
+    assert resolved.optimizer.params == {"lr": 0.1, "flag": False}
 
 
 def test_observers_preserve_order_and_repeated_plugin_parameters(
@@ -405,6 +412,7 @@ def test_observers_preserve_order_and_repeated_plugin_parameters(
         FlushObserverParams(flush=False),
         PeriodicObserverParams(every=7),
     )
+    assert result.resolved_recipe().observers == result.recipe.observers
 
 
 def test_validated_recipe_is_a_typed_frozen_dataclass_with_optional_defaults(
@@ -827,3 +835,173 @@ def test_import_does_not_load_torch_in_a_fresh_subprocess() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "field", ["max_steps", "max_total_flops", "max_wall_clock_seconds"]
+)
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+def test_budget_rejects_non_finite_bounds(field: str, value: float) -> None:
+    config = _config()
+    with pytest.raises(ValidationError):
+        config.BudgetConfig.model_validate({"max_steps": 1, field: value})
+
+
+@pytest.mark.parametrize("slot_path", SLOT_PATHS)
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+def test_load_recipe_rejects_nested_non_finite_values_in_every_slot(
+    tmp_path: Path,
+    registry: PluginRegistry,
+    recipe_data: dict[str, Any],
+    slot_path: tuple[str | int, ...],
+    value: float,
+) -> None:
+    _replace(recipe_data, (*slot_path, "params"), {"nested": [{"value": value}]})
+    with pytest.raises(RecipeValidationError, match="Non-finite float"):
+        _config().load_recipe(_write_yaml(tmp_path, recipe_data), registry=registry)
+
+
+@pytest.mark.parametrize("value", [".inf", "-.inf", ".nan"])
+@pytest.mark.parametrize(
+    "path", ["budget.max_total_flops", "source.params.options.nested"]
+)
+def test_load_recipe_rejects_non_finite_overrides(
+    tmp_path: Path,
+    registry: PluginRegistry,
+    recipe_data: dict[str, Any],
+    value: str,
+    path: str,
+) -> None:
+    with pytest.raises(RecipeValidationError, match="Non-finite float"):
+        _config().load_recipe(
+            _write_yaml(tmp_path, recipe_data),
+            overrides=[f"{path}={value}"],
+            registry=registry,
+        )
+
+
+def test_validate_recipe_rechecks_mutated_nested_params(
+    registry: PluginRegistry, recipe_data: dict[str, Any]
+) -> None:
+    config = _config()
+    recipe = config.RecipeConfig.model_validate(recipe_data)
+    recipe.source.params["options"]["new"] = [{"value": float("nan")}]
+    with pytest.raises(RecipeValidationError, match="recipe.source.params.options.new"):
+        config.validate_recipe(recipe, registry)
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+def test_validate_recipe_rejects_non_finite_plugin_defaults(
+    tmp_path: Path,
+    registry: PluginRegistry,
+    recipe_data: dict[str, Any],
+    value: float,
+) -> None:
+    config = _config()
+
+    class NonFiniteDefaults(SourceParams):
+        unchecked_default: dict[str, Any] = Field(
+            default_factory=lambda: {"nested": [value]}
+        )
+
+    class InvalidSource(SourcePlugin):
+        config_schema = NonFiniteDefaults
+
+    registry.register(SlotKind.SOURCE, "source", InvalidSource, override=True)
+    recipe = config.RecipeConfig.model_validate(recipe_data)
+    with pytest.raises(RecipeValidationError, match="source.params.unchecked_default"):
+        config.validate_recipe(recipe, registry)
+    with pytest.raises(RecipeValidationError, match="source.params.unchecked_default"):
+        config.load_recipe(_write_yaml(tmp_path, recipe_data), registry=registry)
+
+
+def test_resolved_recipe_captures_defaults_in_all_slots_without_mutating_input(
+    monkeypatch: pytest.MonkeyPatch,
+    registry: PluginRegistry,
+    recipe_data: dict[str, Any],
+) -> None:
+    config = _config()
+
+    class Defaults(PluginParams):
+        scale: float = 1.0
+        path: Path = Path("dataset")
+
+    kinds = (
+        SlotKind.SOURCE,
+        SlotKind.LEARNER,
+        SlotKind.SIGNAL,
+        SlotKind.OPTIMIZER,
+        SlotKind.TRAINER,
+        SlotKind.EVALUATOR,
+        SlotKind.OBSERVER,
+        SlotKind.OBSERVER,
+    )
+    for path, kind in zip(SLOT_PATHS, kinds, strict=True):
+        assert isinstance(path[0], str)
+        slot = recipe_data[path[0]]
+        if len(path) == 2:
+            slot = slot[path[1]]
+        slot["params"] = {}
+        monkeypatch.setattr(registry.get(kind, slot["type"]), "config_schema", Defaults)
+    recipe = config.RecipeConfig.model_validate(recipe_data)
+    original = recipe.model_dump()
+    validated = config.validate_recipe(recipe, registry)
+    resolved = validated.resolved_recipe()
+    assert validated.recipe == recipe
+    assert recipe.model_dump() == original
+    assert resolved.model_config["frozen"] is True
+    assert resolved is not recipe
+    dumped = resolved.model_dump(mode="json")
+    for path in SLOT_PATHS:
+        slot = dumped[path[0]]
+        if len(path) == 2:
+            slot = slot[path[1]]
+        assert slot["params"] == {"scale": 1.0, "path": "dataset"}
+    assert [slot.type for slot in resolved.observers] == ["flush", "periodic"]
+
+    class ChangedDefaults(Defaults):
+        scale: float = 7.0
+
+    monkeypatch.setattr(SourcePlugin, "config_schema", ChangedDefaults)
+    changed = config.validate_recipe(recipe, registry).resolved_recipe()
+    assert changed.source.params == {"scale": 7.0, "path": "dataset"}
+    assert resolved.canonical_hash() != changed.canonical_hash()
+    assert resolved.resume_fingerprint() != changed.resume_fingerprint()
+    assert validated.recipe == recipe
+
+
+def test_resume_fingerprint_is_canonical_and_excludes_only_budget(
+    recipe_data: dict[str, Any],
+) -> None:
+    config = _config()
+    recipe = config.RecipeConfig.model_validate(recipe_data)
+    without_budget = recipe.model_dump(mode="json", exclude={"budget"})
+    expected = hashlib.sha256(
+        json.dumps(
+            without_budget, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    ).hexdigest()
+    assert recipe.resume_fingerprint() == expected
+    extended = copy.deepcopy(recipe_data)
+    extended["budget"] = {
+        "max_steps": 100,
+        "max_total_flops": 500.0,
+        "max_wall_clock_seconds": 60.0,
+    }
+    extension = config.RecipeConfig.model_validate(extended)
+    assert extension.resume_fingerprint() == recipe.resume_fingerprint()
+    assert extension.canonical_hash() != recipe.canonical_hash()
+    for path, value in (
+        (("loop", "seed"), 73),
+        (("source", "type"), "different"),
+        (("learner", "params", "width"), 32),
+        (("trainer",), None),
+        (("evaluator",), None),
+        (("observers",), list(reversed(recipe_data["observers"]))),
+    ):
+        changed = copy.deepcopy(recipe_data)
+        _replace(changed, path, value)
+        assert (
+            config.RecipeConfig.model_validate(changed).resume_fingerprint()
+            != recipe.resume_fingerprint()
+        )

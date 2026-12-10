@@ -2,7 +2,10 @@
 
 LoopDriver owns store reads/writes. Immutable shards survive checkpoint index
 rollbacks; the index is authoritative, so reopening never resurrects discarded
-future rows. Cache generations contain IDs/accounting only, never payload copies.
+future rows. Cache generations contain IDs/accounting and source control state,
+never payload copies. Persisted payloads and control state must round-trip through
+dumps_plain/loads_plain: convert Pydantic models to plain containers, exclude
+object-containing NumPy dtypes, and define enums in importable modules, not __main__.
 This store does not lock concurrent writers or garbage-collect old shards.
 Underscored atomic/codec helpers are internal shared implementation details.
 """
@@ -13,6 +16,7 @@ import json
 import math
 import os
 import struct
+from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from enum import Enum
@@ -97,6 +101,11 @@ def _encode_plain(value: Any, *, canonical: bool) -> Any:
         }
     if isinstance(value, Enum):
         cls = type(value)
+        if cls.__module__ == "__main__":
+            raise TypeError(
+                "Persisted enums must be defined in an importable module, "
+                f"not __main__: {cls.__qualname__}"
+            )
         if "<locals>" in cls.__qualname__ or value.name is None:
             raise TypeError(
                 f"Enum must have an importable class and named member: {cls}"
@@ -207,8 +216,10 @@ def dumps_plain(value: Any, *, canonical: bool = False) -> str:
 
     Preserves Python float/complex bits and NumPy scalar/array dtype, shape, and
     raw bytes, including non-finite bit patterns. Supports plain containers,
-    Path, bytes, and importable named Enum members. Convert Pydantic models first.
-    User dictionaries are tagged so user keys cannot collide with codec tags.
+    Path, bytes, and named Enum members defined in importable modules, not __main__.
+    Persisted values must round-trip through dumps_plain/loads_plain: convert
+    Pydantic models to plain containers and avoid object-containing dtypes in both
+    NumPy arrays and scalars. User dictionaries cannot collide with codec tags.
 
     Args:
         value: Supported plain value; framework objects are forbidden.
@@ -260,21 +271,29 @@ class ExampleStore:
 
     LoopDriver alone resolves IDs and persists batches. Restoring an index changes
     the visible view without rewriting/deleting shards, preserving older checkpoint
-    references. Payloads live here; generation caches retain only IDs/accounting.
-    File/index failures propagate; concurrent writers are unsupported.
+    references. Payloads live here; generation caches retain IDs/accounting and
+    source control state. Shard files must never change in place: get_by_ids keeps
+    Parquet row lists in a bounded 32-shard read LRU. Returned payloads are decoded
+    independently, so caller mutations do not alter cached rows. File/index failures
+    propagate; concurrent writers are unsupported.
     """
 
-    def __init__(self, root_dir: Path) -> None:
+    def __init__(self, root_dir: Path, *, initialize: bool = True) -> None:
         """Create/open root_dir and validate the persisted index if present.
+
+        initialize=False validates an existing view without creating directories,
+        for resume preflight. Construct normally before running storage operations.
 
         Raises:
             ValueError: The index schema or a shard location is invalid.
             FileNotFoundError: An indexed shard is absent.
         """
         self.root_dir = Path(root_dir)
-        self.root_dir.mkdir(parents=True, exist_ok=True)
+        if initialize:
+            self.root_dir.mkdir(parents=True, exist_ok=True)
         self._index_path = self.root_dir / "index.json"
         self._index: dict[str, tuple[str, int]] = {}
+        self._shard_cache: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
         if self._index_path.exists():
             self._index = self._validate_state(json.loads(self._index_path.read_text()))
 
@@ -347,7 +366,9 @@ class ExampleStore:
         """Read examples in requested order, preserving repeated IDs.
 
         LoopDriver owns this lookup; plugins receive resolved examples or plain IDs.
-        An empty request returns an empty tuple.
+        An empty request returns an empty tuple. Recent immutable shards are served
+        from a 32-shard LRU; a miss reads the full shard. Each returned example has
+        independently decoded payload and metadata, including repeated IDs.
 
         Raises:
             KeyError: Any requested ID is missing from the current view.
@@ -361,10 +382,16 @@ class ExampleStore:
             return ()
         import pyarrow.parquet as pq
 
-        shards = {
-            name: pq.read_table(self.root_dir / name).to_pylist()
-            for name in dict.fromkeys(self._index[example_id][0] for example_id in ids)
-        }
+        shards: dict[str, list[dict[str, Any]]] = {}
+        for name in dict.fromkeys(self._index[example_id][0] for example_id in ids):
+            if name not in self._shard_cache:
+                self._shard_cache[name] = pq.read_table(
+                    self.root_dir / name
+                ).to_pylist()
+                if len(self._shard_cache) > 32:
+                    self._shard_cache.popitem(last=False)
+            self._shard_cache.move_to_end(name)
+            shards[name] = self._shard_cache[name]
         result = []
         for example_id in ids:
             name, row = self._index[example_id]
@@ -388,6 +415,7 @@ class ExampleStore:
 
         Discarded future shards remain on disk but are invisible; reopening uses only
         the restored index. Validation completes before the view is changed.
+        Cached immutable rows remain valid; lookups always follow the restored index.
 
         Raises:
             ValueError: The state schema or a shard location is invalid.

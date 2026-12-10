@@ -20,7 +20,7 @@ A declarative YAML **Recipe** composes six primary slots (`Source`, `Learner`, `
 
 * **Tensor-free boundaries:** No raw framework tensors cross slot boundaries. `Example`, `UpdateDirective`, `WeightUpdate`, `SignalResult`, `StepEvent`, and `EvalEvent` contain only plain Python/NumPy/Pydantic types.
 * **Capability sets (no linear ranking):** `Source` declares `capabilities: ClassVar[frozenset[Capability]]` from `{FILTERABLE, CONDITIONABLE, TRAINABLE}`. `Optimizer` declares `required_capabilities`. Load-time validation checks subset compatibility (`required_capabilities ⊆ capabilities`), raising `CapabilityMismatchError` on failure.
-* **Validated recipe parameters:** `validate_recipe()` returns a small frozen `ValidatedRecipe` dataclass. Its `observer_params: tuple[BaseModel, ...]` preserves one validated parameter model per configured observer, in recipe order, including an empty tuple when no observers are configured. Multiple observers must not overwrite one another under a single `SlotKind.OBSERVER` key.
+* **Validated recipe parameters:** `validate_recipe()` returns a frozen `ValidatedRecipe` whose `recipe` preserves the original parsed recipe. Call `resolved_recipe()` to include schema-resolved plugin defaults, as used by CLI manifests, cache keys, and resume fingerprints. `observer_params: tuple[BaseModel, ...]` preserves one validated model per observer in recipe order (empty when absent). `load_recipe()` and `validate_recipe()` reject non-finite floats (`.inf`, `-.inf`, `.nan`), including nested plugin parameters, with `RecipeValidationError` before run output is written.
 * **Protocol purity:** No class-level default attributes on `typing.Protocol` definitions so structurally matched third-party plugins never break. Optional flags (`is_deterministic`, `cache_version`, `requires_stateful_probe`) are read via `getattr(cls, ..., default)`.
 * **Explicit probe timing:** `ProbeArtifacts` carries `pre_eval_losses: dict[str, float]`, `post_eval_losses: dict[str, float]`, and `train_loss_curve: tuple[float, ...]` so stateful loss-drop rewards (EpiGen) and scaling-law curves (EpiSelect) are first-class.
 * **Unbiased policy gradients:** `Example.provenance` records `SamplingParams(temperature, top_p, top_k)`. `HFSource.update_weights()` recomputes sequence log-probs under the exact recorded `temperature` and rejects truncated sampling (`top_p` below `1.0` or `top_k` above `0`) loudly.
@@ -32,6 +32,16 @@ A declarative YAML **Recipe** composes six primary slots (`Source`, `Learner`, `
 
 
 `SignalResult.diagnostics` accepts `dict[str, float | list[float]]` so external plugins can persist 1D spectra or layer norms automatically.
+
+Persisted examples, control state, and hook results must round-trip through
+`dumps_plain`/`loads_plain`: convert Pydantic models to plain containers, avoid
+object-containing NumPy dtypes (arrays and scalars), and define persisted enums
+in importable modules, never `__main__`. Strictly typed plugins annotate class
+metadata as `capabilities: ClassVar[frozenset[Capability]]` and
+`config_schema: ClassVar[type[BaseModel]]`. Backend contract subclasses can opt
+into RNG isolation checks via `LearnerContractTests.capture_backend_rng_state()`,
+returning detached plain/NumPy state; backend authors still own autograd
+graph-lifetime tests.
 
 ### Runtime Flow & On-Disk Run Schema
 
@@ -72,17 +82,26 @@ steps. Before each step the driver checks the cumulative budget:
 ```
 
 A generation cache hit is usable only if every cached ID is in the current store
-view; payloads are read from the store, never duplicated in the cache. Stateful
-learners always execute probes: `trajectory_key` chains their batch/config/hook
+view; payloads are read from the store, never duplicated in the cache.
+`CachedGeneration.post_source_state` records plain post-generation control state;
+cache hits replay it through `source.load_state_dict()` when present, preserving
+deterministic stateful source transitions. Stateful learners always execute
+probes: `trajectory_key` chains their batch/config/hook
 history because cached artifacts cannot replay weight transitions. Independent
 `source_trajectory_key` chains successful source updates, invalidating generation
 keys even with stateless learners and a shared cache. Both keys enter generation
 configuration and survive checkpoints. Optional flags use explicit defaults:
 `is_deterministic=True`, `cache_version="1"`, `requires_stateful_probe=False`.
 
+Direct Python `LoopDriver` callers also receive schema-resolved cache keys and
+resume fingerprints for the source, learner, signal, and optimizer. Resolution
+validates recipe parameters against each slot class's `config_schema`; it does
+not introspect arbitrary mutated instance attributes.
+
 ```text
 runs/<run_id>/
-|-- manifest.json                   # Resolved recipe/hash, seed, versions, git/plugins
+|-- manifest.json                   # Immutable initial resolved recipe/hash and provenance
+|-- resume_history.jsonl            # Appended continuation checkpoint/hash, budget, git state
 |-- events.jsonl                    # Flushed schema-versioned step/eval records
 |-- samples.parquet                 # Created on a configured sample interval
 |-- store/
@@ -90,7 +109,7 @@ runs/<run_id>/
 |   `-- shard-<uuid>.parquet         # Immutable payloads; retained across rollbacks
 |-- cache/
 |   |-- index.json                  # Persistent least-to-most-recent access order
-|   |-- generation-<sha256>.json     # IDs and accounting only
+|   |-- generation-<sha256>.json     # IDs, accounting, post-source control state; no payloads
 |   `-- probe-<sha256>.json          # Detached probe artifacts
 `-- checkpoints/
     `-- step_XXXXXX/                # Six-digit completed-step count
@@ -100,20 +119,38 @@ runs/<run_id>/
 ```
 
 Checkpoint `state.json` contains version, completed steps, both trajectory keys,
-budget state, store index view, source/optimizer control state, Python/NumPy and
-optional Torch CPU RNG state, and relative learner/source snapshot references.
+`recipe_fingerprint`, `recipe_canonical_hash`, budget state, store index view,
+source/optimizer control state, Python/NumPy and optional Torch CPU RNG state,
+and relative learner/source snapshot references.
 Control state uses the plain-value JSON codec; framework weights stay in plugin
-snapshot files. Snapshot paths must stay inside the staging directory; `.tmp`
+snapshot files. For trainable sources, `state_dict()`/`load_state_dict()` own plain
+control state and `snapshot()`/`restore()` own on-disk framework weights. Both
+`LoopDriver` and `TrainableSourceContractTests` restore control state alongside
+the weight snapshot. Snapshot paths must stay inside the staging directory; `.tmp`
 files/directories are cleaned on failure. Checkpoints reference store shards and
 are not standalone copies of the run. Storage/cache assume one writer; shard
-immutability preserves old checkpoint views, while cache eviction uses persisted
-logical access order, independent of wall-clock time.
+immutability preserves old checkpoint views. `ExampleStore` keeps at most 32
+Parquet shard row lists in a read LRU; shard files must never be edited in place.
+Returned examples are decoded independently, so caller mutations do not alter
+cached rows. Content-addressed cache eviction uses persisted logical access
+order, independent of wall-clock time.
+
+Resume preflight rejects missing recipe fingerprints and compares the resolved
+recipe's `resume_fingerprint()`, which excludes only `budget`. Budget-only
+extensions may continue a run; seed, slot, or plugin-parameter changes require
+a new run. Checkpoints require their owning run directory's `store/` shards:
+resuming into a different `--out` without those shards fails before creating the
+destination. An older checkpoint also fails preflight if future `step_*`
+checkpoint directories exist, before any telemetry rewind. The CLI preserves
+the initial `manifest.json` and appends `resumed_from`, `canonical_hash`, `budget`,
+and `git` to `resume_history.jsonl`; observers receive the original manifest.
 
 On resume the driver restores store/budget/control state, learner/source snapshots,
 and trajectory keys, then rewinds built-in events and samples to completed steps.
 It invokes `on_run_start` and restores RNG streams **last**, after all restoration
-and startup I/O, before the next step. `on_run_end` runs in `finally`, including
-error exits. Unknown FLOPs remain `None` (JSON `null`); `0.0` means known zero work.
+and startup I/O, before the next step. After preflight succeeds, `on_run_end` runs
+in `finally`, including error exits; rejected preflight calls no observers.
+Unknown FLOPs remain `None` (JSON `null`); `0.0` means known zero work.
 Unknown compute under a FLOPs cap raises before budget counters change.
 
 ### Explicit Non-Goals (Deferred to v1.1 / v2)

@@ -30,6 +30,11 @@ Only verified work is complete. Step 0 was verified with `uv sync --all-groups &
 - [x] Step 7.5 — Public API clarity and docstrings (verified).
   - Explicit module exports and lightweight `litl.core` plugin re-exports; documented ownership, state/snapshots, nullable FLOPs, hooks, cache/rollback semantics, and the 11-step runtime/on-disk schema, with a ten-line external contract guide.
   - `make check` passed (Ruff lint/format, strict mypy, 600 tests). AST comparison confirmed unchanged existing runtime bodies, imports, signatures, and defaults; tests are unchanged. Fresh core/CLI imports load no NumPy, PyArrow, Torch, or storage/execution modules.
+- [x] Milestone 1.5 — Dogfood blocker fixes and bounded guards (verified).
+  - Fixed H1/H2/H3/M1/M2/M3/M4/M6/L1: resolved defaults and finite config validation, cached source-state replay, nonmutating resume preflight, preserved manifests with resume history, and aligned persistence/snapshot contracts. Checkpoints now carry recipe identity; non-budget changes and legacy checkpoints without fingerprints fail before restoration.
+  - Added a 32-shard immutable read LRU and optional framework-independent backend RNG isolation hook. Regression tests cover cache hits/eviction, contract failures, and rejected resumes without file/slot/observer mutation.
+  - `uv run --frozen env UV_FROZEN=1 UV_NO_SYNC=1 PYTHONDONTWRITEBYTECODE=1 make check` passed: Ruff lint/format, strict mypy (25 files), and 735 tests (11.24 s). Only the 12 authorized files changed; `dogfood/`, dependency files, and later ladder steps remain untouched.
+  - Documentation sync verified: docstrings and DESIGN now cover resolved recipes, resume provenance, split source state, persistence/typing rules, backend RNG checks, and the 32-shard read cache; `make check` passed (Ruff lint/format, strict mypy, 735 tests), with unchanged runtime ASTs/signatures and test bytes.
 - [ ] Step 8 — HFSource and unbiased log-probability recomputation.
 - [ ] Step 9 — HFLearner and second-order hook isolation with explicit graph cleanup.
 - [ ] Step 10 — EpiplexitySignal and ReinforceOptimizer; mandatory upstream-default verification first.

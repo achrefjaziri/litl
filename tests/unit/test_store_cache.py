@@ -197,6 +197,135 @@ def test_store_empty_batch_and_empty_lookup(tmp_path: Path) -> None:
     assert _disk_snapshot(tmp_path) == before
 
 
+def _watch_shard_reads(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    parquet = importlib.import_module("pyarrow.parquet")
+    original = parquet.read_table
+    reads: list[Path] = []
+
+    def tracked_read(path: Path, *args: Any, **kwargs: Any) -> Any:
+        reads.append(Path(path))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(parquet, "read_table", tracked_read)
+    return reads
+
+
+def test_store_shard_cache_reuses_reads_without_sharing_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store_module = importlib.import_module("litl.core.store")
+    store = store_module.ExampleStore(tmp_path)
+    first, second = _example("first"), _example("second")
+    store.put_batch((first, second))
+    reads = _watch_shard_reads(monkeypatch)
+    result = store.get_by_ids(("first", "second", "first"))
+    assert len(reads) == 1
+    result[0].payload["f32"][:] = 99
+    result[0].payload["nested"]["list"].append("changed")
+    result[0].metadata["tags"].append("changed")
+    result[0].provenance.metadata["nested"]["split"].append("changed")
+    _assert_plain_equal(result[2], first)
+    _assert_plain_equal(store.get_by_ids(("second", "first")), (second, first))
+    assert len(reads) == 1
+
+
+def test_store_shard_cache_evicts_least_recently_read_of_32_shards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store_module = importlib.import_module("litl.core.store")
+    store = store_module.ExampleStore(tmp_path)
+    examples = tuple(
+        Example(str(index), {"value": index}, Provenance("test", index))
+        for index in range(33)
+    )
+    for example in examples:
+        store.put_batch((example,))
+    reads = _watch_shard_reads(monkeypatch)
+    ids = tuple(example.id for example in examples)
+    _assert_plain_equal(store.get_by_ids(ids[:32]), examples[:32])
+    assert len(reads) == 32
+    store.get_by_ids(("0",))  # Promote the first shard before inserting the 33rd.
+    store.get_by_ids(("32",))
+    assert len(reads) == 33
+    store.get_by_ids(("0",))
+    assert len(reads) == 33
+    _assert_plain_equal(store.get_by_ids(("1",)), (examples[1],))
+    assert len(reads) == 34
+    assert reads[-1] == reads[1]
+    # One request may span more shards than the cache retains.
+    _assert_plain_equal(store.get_by_ids(ids), examples)
+
+
+def test_store_shard_cache_preserves_checkpoint_visibility_and_reused_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store_module = importlib.import_module("litl.core.store")
+    store = store_module.ExampleStore(tmp_path)
+    first, future = _example("first"), _example("future")
+    store.put_batch((first,))
+    checkpoint = store.state_dict()
+    store.put_batch((future,))
+    future_checkpoint = store.state_dict()
+    reads = _watch_shard_reads(monkeypatch)
+    store.get_by_ids(("first", "future"))
+    assert len(reads) == 2
+    store.load_state_dict(checkpoint)
+    with pytest.raises(KeyError, match="future"):
+        store.get_by_ids(("future",))
+    _assert_plain_equal(store.get_by_ids(("first",)), (first,))
+    assert len(reads) == 2
+    replacement = replace(future, payload={"new": True})
+    store.put_batch((replacement,))
+    _assert_plain_equal(store.get_by_ids(("future",)), (replacement,))
+    assert len(reads) == 3
+    store.load_state_dict(future_checkpoint)
+    _assert_plain_equal(store.get_by_ids(("future", "first")), (future, first))
+    assert len(reads) == 3
+
+
+def test_store_rejects_main_module_enum_before_writing_shard(tmp_path: Path) -> None:
+    store_module = importlib.import_module("litl.core.store")
+    ScriptKind = Enum("ScriptKind", {"TEXT": "text"}, module="__main__", type=str)
+    store = store_module.ExampleStore(tmp_path)
+    before = _disk_snapshot(tmp_path)
+    example = replace(_example("script-enum"), payload={"kind": ScriptKind.TEXT})
+    with pytest.raises(TypeError, match="importable module.*__main__"):
+        store.put_batch((example,))
+    assert len(store) == 0
+    assert _disk_snapshot(tmp_path) == before
+
+
+def test_preflight_storage_construction_leaves_absent_directories_absent(
+    tmp_path: Path,
+) -> None:
+    store_module = importlib.import_module("litl.core.store")
+    cache_module = importlib.import_module("litl.core.cache")
+    root = tmp_path / "absent"
+    store = store_module.ExampleStore(root / "store", initialize=False)
+    cache = cache_module.ContentAddressedCache(root / "cache", initialize=False)
+    assert len(store) == cache.entry_count() == 0
+    assert not root.exists()
+
+
+def test_preflight_storage_construction_does_not_evict_or_modify_files(
+    tmp_path: Path,
+) -> None:
+    store_module = importlib.import_module("litl.core.store")
+    cache_module = importlib.import_module("litl.core.cache")
+    store = store_module.ExampleStore(tmp_path / "store")
+    store.put_batch((_example("a"),))
+    cache = cache_module.ContentAddressedCache(tmp_path / "cache")
+    cache.put_generation("generation", cache_module.CachedGeneration(("a",)))
+    before = _disk_snapshot(tmp_path)
+    store_view = store_module.ExampleStore(tmp_path / "store", initialize=False)
+    cache_view = cache_module.ContentAddressedCache(
+        tmp_path / "cache", max_cache_gb=1 / 1024**3, initialize=False
+    )
+    assert len(store_view) == cache_view.entry_count() == 1
+    assert cache_view.total_bytes() > cache_view.max_bytes
+    assert _disk_snapshot(tmp_path) == before
+
+
 @pytest.mark.parametrize("ids", [("missing-a",), ("a", "missing-a", "missing-b", "a")])
 def test_store_missing_ids_are_loud(tmp_path: Path, ids: tuple[str, ...]) -> None:
     store_module = importlib.import_module("litl.core.store")
@@ -369,10 +498,12 @@ def test_cached_generation_is_frozen_with_independent_defaults() -> None:
         "generated_tokens",
         "flops",
         "metrics",
+        "post_source_state",
     }
     assert first.generated_tokens == 0 and first.flops is None
     assert first.metrics == second.metrics == {}
     assert first.metrics is not second.metrics
+    assert first.post_source_state is second.post_source_state is None
     with pytest.raises(FrozenInstanceError):
         first.generated_tokens = 1
 
@@ -391,6 +522,7 @@ def test_cache_generation_and_probe_round_trip(
         generated_tokens=37,
         flops=flops,
         metrics={"entropy": 0.125},
+        post_source_state={"cursor": 3, "rng": np.arange(4, dtype=np.uint64)},
     )
     probe = _probe(flops)
     cache.put_generation("a" * 64, generation)
@@ -414,7 +546,9 @@ def test_generation_files_reference_ids_without_example_payloads(
     ids = store.put_batch((example,))
     root = tmp_path / "cache"
     cache = cache_module.ContentAddressedCache(root)
-    generation = cache_module.CachedGeneration(ids, 12, 64.0, {"quality": 0.5})
+    generation = cache_module.CachedGeneration(
+        ids, 12, 64.0, {"quality": 0.5}, post_source_state={"cursor": 1}
+    )
     cache.put_generation("a" * 64, generation)
     contents = [data for data, _ in _disk_snapshot(root).values()]
     assert contents
@@ -427,8 +561,26 @@ def test_generation_files_reference_ids_without_example_payloads(
         "generated_tokens",
         "flops",
         "metrics",
+        "post_source_state",
     }
     _assert_plain_equal(store.get_by_ids(restored.example_ids), (example,))
+
+
+def test_cache_loads_legacy_generation_without_source_state(tmp_path: Path) -> None:
+    store_module = importlib.import_module("litl.core.store")
+    cache_module = importlib.import_module("litl.core.cache")
+    generation = cache_module.CachedGeneration(("legacy",), 7, 3.0, {"score": 1.0})
+    cache = cache_module.ContentAddressedCache(tmp_path)
+    cache.put_generation("legacy", generation)
+    entry = next(tmp_path.glob("generation-*.json"))
+    data = store_module.loads_plain(entry.read_text())
+    del data["post_source_state"]
+    entry.write_text(store_module.dumps_plain(data))
+    index = json.loads((tmp_path / "index.json").read_text())
+    index["entries"][0]["bytes"] = entry.stat().st_size
+    (tmp_path / "index.json").write_text(json.dumps(index))
+    reopened = cache_module.ContentAddressedCache(tmp_path)
+    _assert_plain_equal(reopened.get_generation("legacy"), generation)
 
 
 def _chain(

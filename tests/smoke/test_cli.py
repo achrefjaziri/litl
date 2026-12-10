@@ -443,11 +443,10 @@ def test_manifest_rejects_nan_and_preserves_previous_file(
     data = _recipe_data()
     module.write_manifest(tmp_path, RecipeConfig.model_validate(data), git_dir=tmp_path)
     before = (tmp_path / "manifest.json").read_bytes()
-    data["source"]["params"]["bad"] = float("nan")
+    recipe = RecipeConfig.model_validate(data)
+    recipe.source.params["bad"] = float("nan")
     with pytest.raises(ValueError):
-        module.write_manifest(
-            tmp_path, RecipeConfig.model_validate(data), git_dir=tmp_path
-        )
+        module.write_manifest(tmp_path, recipe, git_dir=tmp_path)
     assert (tmp_path / "manifest.json").read_bytes() == before
     assert not list(tmp_path.rglob("*.tmp"))
 
@@ -823,6 +822,9 @@ def test_cli_resume_rewinds_to_checkpoint_and_matches_uninterrupted_bytes(
     assert [row["step"] for row in _step_records(resumed)] == [0, 1, 2]
     checkpoint = resumed / "checkpoints" / "step_000002"
     assert checkpoint.is_dir()
+    original_manifest = (resumed / "manifest.json").read_bytes()
+    resumed_git = {"available": True, "sha": "a" * 40, "dirty": True, "diff": "change"}
+    monkeypatch.setattr("litl.core.manifest._git_state", lambda directory: resumed_git)
     resume = checkpoint if resume_kind == "checkpoint" else resumed
     assert (
         cli.main(
@@ -846,10 +848,22 @@ def test_cli_resume_rewinds_to_checkpoint_and_matches_uninterrupted_bytes(
         pq.read_table(resumed / "samples.parquet").to_pylist()
         == pq.read_table(reference / "samples.parquet").to_pylist()
     )
-    assert (
-        _strict_json(resumed / "manifest.json")["canonical_hash"]
-        == _strict_json(reference / "manifest.json")["canonical_hash"]
-    )
+    assert (resumed / "manifest.json").read_bytes() == original_manifest
+    assert _strict_json(resumed / "manifest.json")["recipe"]["budget"]["max_steps"] == 3
+    history = [
+        json.loads(line)
+        for line in (resumed / "resume_history.jsonl").read_text().splitlines()
+    ]
+    assert history == [
+        {
+            "resumed_from": str(checkpoint),
+            "canonical_hash": _strict_json(reference / "manifest.json")[
+                "canonical_hash"
+            ],
+            "budget": _strict_json(reference / "manifest.json")["recipe"]["budget"],
+            "git": resumed_git,
+        }
+    ]
     assert checkpoint in StatefulLearner.restored_paths[-1].parents
     assert not list(resumed.rglob("*.tmp"))
 
@@ -923,6 +937,183 @@ def test_cli_errors_return_one_and_explain_on_stderr(
     error = capsys.readouterr().err
     assert expected in error.lower()
     assert "Traceback" not in error
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+@pytest.mark.parametrize("via_override", [False, True])
+@pytest.mark.parametrize(
+    "field",
+    ["budget.max_total_flops", "signal.params.scale", "learner.params.settings.delta"],
+)
+def test_cli_non_finite_values_fail_before_creating_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    value: float,
+    via_override: bool,
+    field: str,
+) -> None:
+    cli = importlib.import_module("litl.cli")
+    registry = _registry(monkeypatch)
+    recipe = _write_recipe(tmp_path, observers=True)
+    output = tmp_path / "uncreated"
+    args = ["search", str(recipe), "--out", str(output)]
+    if via_override:
+        encoded = yaml.safe_dump(value).splitlines()[0]
+        args.extend(["--set", f"{field}={encoded}"])
+    else:
+        data = _recipe_data(observers=True)
+        target = data
+        parts = field.split(".")
+        for part in parts[:-1]:
+            target = target[part]
+        target[parts[-1]] = value
+        recipe.write_text(yaml.safe_dump(data))
+    assert cli.main(args, registry=registry) == 1
+    assert "Non-finite float" in capsys.readouterr().err
+    assert not output.exists()
+    assert not RecordingObserver.instances
+    assert not StatefulLearner.factory_params
+
+
+def test_cli_manifest_records_resolved_plugin_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = importlib.import_module("litl.cli")
+    registry = _registry(monkeypatch)
+    _fixed_clock(monkeypatch)
+
+    class DefaultSignalParams(SignalParams):
+        scale: float = 3.0
+
+    monkeypatch.setattr(GainSignal, "config_schema", DefaultSignalParams)
+    data = _recipe_data()
+    data["signal"]["params"] = {}
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(yaml.safe_dump(data))
+    output = tmp_path / "run"
+    assert (
+        cli.main(["search", str(recipe), "--out", str(output)], registry=registry) == 0
+    )
+    manifest = _strict_json(output / "manifest.json")
+    assert manifest["recipe"]["signal"]["params"] == {"scale": 3.0}
+    resolved = RecipeConfig.model_validate(manifest["recipe"])
+    assert manifest["canonical_hash"] == resolved.canonical_hash()
+    checkpoint = _strict_json(output / "checkpoints" / "step_000004" / "state.json")
+    assert checkpoint["recipe_fingerprint"] == resolved.resume_fingerprint()
+    assert checkpoint["recipe_canonical_hash"] == manifest["canonical_hash"]
+    assert all(row["signal"]["value"] == 0.75 for row in _step_records(output))
+    assert yaml.safe_load(recipe.read_text())["signal"]["params"] == {}
+    assert not (output / "resume_history.jsonl").exists()
+
+
+def _run_files(directory: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(directory)): path.read_bytes()
+        for path in directory.rglob("*")
+        if path.is_file()
+    }
+
+
+@pytest.mark.parametrize(
+    "failure,expected",
+    [
+        ("seed", "non-budget changes require a new run"),
+        ("params", "non-budget changes require a new run"),
+        ("older-checkpoint", "step_000004"),
+        ("different-output", "owning run directory's store"),
+        ("missing-store-shard", "owning run directory's store"),
+        ("missing-manifest", "valid original manifest"),
+        ("invalid-manifest", "valid original manifest"),
+    ],
+)
+def test_cli_resume_preflight_rejects_without_touching_run_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+    expected: str,
+) -> None:
+    cli = importlib.import_module("litl.cli")
+    registry = _registry(monkeypatch)
+    _fixed_clock(monkeypatch)
+    recipe = _write_recipe(tmp_path, observers=True)
+    output = tmp_path / "run"
+    assert (
+        cli.main(["search", str(recipe), "--out", str(output)], registry=registry) == 0
+    )
+    manifest = output / "manifest.json"
+    if failure == "missing-manifest":
+        manifest.unlink()
+    elif failure == "invalid-manifest":
+        manifest.write_text('{"schema_version": 1, "recipe": null}')
+    elif failure == "missing-store-shard":
+        state = _strict_json(output / "checkpoints" / "step_000004" / "state.json")
+        location = next(iter(state["store"]["ids"].values()))
+        (output / "store" / location["shard"]).unlink()
+    before = _run_files(output)
+    observers_before = len(RecordingObserver.instances)
+    checkpoint = (
+        output
+        / "checkpoints"
+        / ("step_000002" if failure == "older-checkpoint" else "step_000004")
+    )
+    args = ["search", str(recipe), "--resume", str(checkpoint)]
+    if failure == "seed":
+        args.extend(["--set", "loop.seed=999"])
+    elif failure == "params":
+        args.extend(["--set", "signal.params.scale=9.0"])
+    elif failure == "different-output":
+        args.extend(["--out", str(tmp_path / "different")])
+    assert cli.main(args, registry=registry) == 1
+    error = capsys.readouterr().err
+    assert expected in error
+    assert "Traceback" not in error
+    assert _run_files(output) == before
+    assert len(RecordingObserver.instances) == observers_before
+    assert not (tmp_path / "different").exists()
+    assert not StatefulLearner.restored_paths
+
+
+def test_cli_resume_appends_history_and_passes_original_manifest_to_observers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = importlib.import_module("litl.cli")
+    registry = _registry(monkeypatch)
+    _fixed_clock(monkeypatch)
+    recipe = _write_recipe(tmp_path, observers=True)
+    output = tmp_path / "run"
+    assert (
+        cli.main(["search", str(recipe), "--out", str(output)], registry=registry) == 0
+    )
+    original = (output / "manifest.json").read_bytes()
+    for max_steps in (7, 9):
+        assert (
+            cli.main(
+                [
+                    "search",
+                    str(recipe),
+                    "--resume",
+                    str(output),
+                    "--set",
+                    f"budget.max_steps={max_steps}",
+                ],
+                registry=registry,
+            )
+            == 0
+        )
+        assert (output / "manifest.json").read_bytes() == original
+        for observer in RecordingObserver.instances[-2:]:
+            assert observer.starts == [json.loads(original)]
+    history = [
+        json.loads(line)
+        for line in (output / "resume_history.jsonl").read_text().splitlines()
+    ]
+    assert [entry["budget"]["max_steps"] for entry in history] == [7, 9]
+    assert [Path(entry["resumed_from"]).name for entry in history] == [
+        "step_000004",
+        "step_000006",
+    ]
 
 
 def test_cli_invalid_arguments_follow_argparse_exit_convention(

@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import random
+import re
 import shutil
 import time
 from collections.abc import Callable, Sequence
@@ -24,7 +25,7 @@ from litl.core.cache import (
     chain_trajectory_key,
     make_cache_key,
 )
-from litl.core.config import RecipeConfig
+from litl.core.config import RecipeConfig, _assert_finite
 from litl.core.errors import CapabilityMismatchError, RecipeValidationError
 from litl.core.interfaces import (
     ArtifactRequest,
@@ -151,22 +152,40 @@ class LoopDriver:
         10. Emit StepEvent copies and periodic samples to built-in observers.
         11. Atomically checkpoint at the configured completed-step interval.
 
-    Generation cache hits require all IDs in the current store view. Deterministic
+    Generation cache hits require all IDs in the current store view and replay
+    cached post-generation source control state when available. Deterministic
     STATELESS probes may reuse artifacts; STATEFUL probes always run and chain
     trajectory_key. Successful source updates independently chain
     source_trajectory_key, even with stateless learners. Both keys participate in
     generation configuration, preventing stale reuse across shared-cache runs.
 
+    Cache keys and resume fingerprints resolve recipe params against runtime
+    slot config_schema defaults, including for direct Python callers. Arbitrary
+    mutated instance attributes are not introspected. Non-finite recipe values
+    raise RecipeValidationError before run output is written.
+
     Checkpoints stage in sibling step_XXXXXX.tmp directories and commit by
     os.replace, with finally cleanup. state.json captures completed steps, both
-    trajectory keys, budget/store view, plain source/optimizer control state,
-    Python/NumPy/optional Torch CPU RNG, and relative learner/source snapshots.
+    trajectory keys, resolved recipe fingerprint/hash, budget/store view,
+    plain source/optimizer control state, Python/NumPy/optional Torch CPU RNG,
+    and relative learner/source snapshots.
     Framework weights stay on disk; source snapshots exist only for trainable
-    sources. Snapshot I/O is bracketed by RNG capture/restoration.
+    sources. Source load_state_dict() restores plain control state alongside
+    restore() for on-disk weights, as in TrainableSourceContractTests. Snapshot
+    I/O is bracketed by RNG capture/restoration.
 
-    Resume restores views, control state, snapshots, and keys, rewinds JsonlObserver
-    telemetry, calls on_run_start, then restores RNG last before further stepping.
-    Store shards remain outside checkpoints and must remain available.
+    Resume preflights recipe compatibility, state/shard validity, and future
+    checkpoint conflicts before mutation. It then restores views, control state,
+    snapshots, and keys, rewinds JsonlObserver telemetry, calls on_run_start, and
+    restores RNG last before further stepping. Store shards remain outside
+    checkpoints and must remain available in the owning run's store. Only budget
+    changes may continue a run: resume_fingerprint() excludes budget, while seed,
+    slot, and plugin-parameter changes require a new run. Missing recipe
+    fingerprints and conflicting future step_* checkpoints fail preflight.
+
+    The CLI owns provenance: manifest.json remains the initial run manifest;
+    continuations append to resume_history.jsonl and pass the original manifest
+    to run(). A different --out without the owning store fails before creation.
     """
 
     def __init__(
@@ -215,14 +234,37 @@ class LoopDriver:
             last_checkpoint=self.last_checkpoint,
         )
 
+    def _resolved_recipe(self) -> RecipeConfig:
+        """Resolve source/learner/signal/optimizer schema defaults from recipe params.
+
+        Direct Python callers get the same cache/resume identity protection;
+        arbitrary instance attributes and mutations are not introspected.
+        """
+        data = self.recipe.model_dump(mode="python")
+        try:
+            _assert_finite(data, "recipe")
+            for name, slot in (
+                ("source", self.source),
+                ("learner", self.learner),
+                ("signal", self.signal),
+                ("optimizer", self.optimizer),
+            ):
+                params = type(slot).config_schema.model_validate(data[name]["params"])
+                _assert_finite(params, f"{name}.params")
+                data[name]["params"] = params.model_dump(mode="json")
+            return RecipeConfig.model_validate(data)
+        except ValueError as exc:
+            raise RecipeValidationError(f"Invalid runtime recipe: {exc}") from exc
+
     def run(
         self, *, resume_from: Path | None = None, manifest: dict[str, Any] | None = None
     ) -> RunSummary:
         """Execute until a budget is exhausted, optionally resuming a checkpoint.
 
-        Observer startup precedes stepping; every observer's on_run_end runs in finally
-        with a success/error summary. Resume RNG restoration happens after all startup
-        I/O. Plugin, observer, and unexpected errors propagate without fallback.
+        After preflight succeeds, observer startup precedes stepping and every
+        observer's on_run_end runs in finally with a success/error summary.
+        Rejected preflight calls no observers. Resume RNG restoration happens
+        after all startup I/O. Plugin and observer errors propagate without fallback.
 
         Args:
             resume_from: Committed checkpoint directory, or None for current state.
@@ -233,13 +275,19 @@ class LoopDriver:
 
         Raises:
             CapabilityMismatchError: A directive or checkpoint needs a trainable source.
-            RecipeValidationError: Unknown FLOPs meet a cap, or required Torch is
-                absent.
-            ValueError: Checkpoint state, snapshot paths, or accounting are invalid.
+            RecipeValidationError: Resume state/recipe is incompatible, future
+                checkpoints conflict, required files/Torch are absent, or unknown
+                FLOPs meet a cap.
+            ValueError: Runtime snapshot paths or accounting are invalid.
             KeyError: A requested store ID or required state field is missing.
             FileNotFoundError: Checkpoint files or referenced store shards are absent.
             FileExistsError: A scheduled checkpoint destination already exists.
         """
+        # Rejected resumes must not create output or invoke observer cleanup.
+        if resume_from is not None:
+            self.preflight_resume(resume_from)
+        else:
+            self._resolved_recipe()
         summary: RunSummary | None = None
         try:
             self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -275,7 +323,7 @@ class LoopDriver:
             component_type=self.recipe.source.type,
             cache_version=getattr(self.source, "cache_version", "1"),
             canonical_config={
-                "source": self.recipe.source.model_dump(mode="json"),
+                "source": self._resolved_recipe().source.model_dump(mode="json"),
                 "state": self.source.state_dict(),
                 "trajectory_key": self.trajectory_key,
                 "source_trajectory_key": self.source_trajectory_key,
@@ -288,6 +336,8 @@ class LoopDriver:
             self.store.has_id(item) for item in cached.example_ids
         ):
             examples = self.store.get_by_ids(cached.example_ids)
+            if cached.post_source_state is not None:
+                self.source.load_state_dict(deepcopy(cached.post_source_state))
             return GenerationResult(
                 examples, cached.generated_tokens, cached.flops, cached.metrics
             ), cached.example_ids
@@ -296,7 +346,11 @@ class LoopDriver:
         self.cache.put_generation(
             key,
             CachedGeneration(
-                generated_ids, result.generated_tokens, result.flops, result.metrics
+                generated_ids,
+                result.generated_tokens,
+                result.flops,
+                result.metrics,
+                post_source_state=self.source.state_dict(),
             ),
             is_deterministic=deterministic,
         )
@@ -317,7 +371,7 @@ class LoopDriver:
             }
         )
         config = {
-            "learner": self.recipe.learner.model_dump(mode="json"),
+            "learner": self._resolved_recipe().learner.model_dump(mode="json"),
             "steps": self.recipe.loop.probe_steps,
             "mode": self.learner.mode.value,
             "eval_hash": eval_hash,
@@ -402,7 +456,9 @@ class LoopDriver:
                         "metadata": directive.metadata,
                     }
                 ),
-                learner_config_hash=_hash(self.recipe.source.model_dump(mode="json")),
+                learner_config_hash=_hash(
+                    self._resolved_recipe().source.model_dump(mode="json")
+                ),
                 cache_version=getattr(self.source, "cache_version", "1"),
                 seed=seed,
             )
@@ -442,6 +498,7 @@ class LoopDriver:
             self.last_checkpoint = self._save_checkpoint()
 
     def _save_checkpoint(self) -> Path:
+        resolved = self._resolved_recipe()
         parent = self.run_dir / "checkpoints"
         parent.mkdir(parents=True, exist_ok=True)
         destination = parent / f"step_{self.budget.steps:06d}"
@@ -455,6 +512,8 @@ class LoopDriver:
             staging.mkdir()
             state = {
                 "version": 1,
+                "recipe_fingerprint": resolved.resume_fingerprint(),
+                "recipe_canonical_hash": resolved.canonical_hash(),
                 "completed_steps": self.budget.steps,
                 "trajectory_key": self.trajectory_key,
                 "source_trajectory_key": self.source_trajectory_key,
@@ -483,25 +542,135 @@ class LoopDriver:
                 # Snapshot serialization must not advance the training streams.
                 _restore_rng(rng)
 
+    def preflight_resume(self, checkpoint: Path) -> None:
+        """Validate a continuation without changing slots, storage, or telemetry.
+
+        The resolved resume_fingerprint() excludes only budget; seed, slot, or
+        plugin-parameter changes require a new run. Checkpoints missing a recipe
+        fingerprint are rejected. Referenced shards must exist in the owning
+        run's store, and future step_* directories reject an older checkpoint
+        before telemetry rewind. Neither this check nor CLI preflight creates a
+        different --out destination lacking those shards.
+
+        Raises:
+            RecipeValidationError: State is malformed, the recipe is incompatible,
+                shards/snapshots are missing, or future checkpoints conflict.
+            CapabilityMismatchError: Trainable-source snapshot capability differs.
+        """
+        resolved = self._resolved_recipe()
+        try:
+            state = json.loads((checkpoint / "state.json").read_text())
+            if type(state) is not dict or type(state.get("version")) is not int:
+                raise ValueError("Loop checkpoint requires version=1")
+            if state["version"] != 1:
+                raise ValueError("Loop checkpoint requires version=1")
+            _json_text(state)  # Reject non-standard NaN/Infinity JSON constants.
+            completed = state["completed_steps"]
+            if type(completed) is not int or completed < 0:
+                raise ValueError(
+                    "Checkpoint completed_steps must be a non-negative integer"
+                )
+            for name in ("trajectory_key", "source_trajectory_key"):
+                if state[name] is not None and type(state[name]) is not str:
+                    raise ValueError(f"Checkpoint {name} must be a string or None")
+            for name in ("recipe_fingerprint", "recipe_canonical_hash"):
+                if (
+                    type(state.get(name)) is not str
+                    or re.fullmatch(r"[0-9a-f]{64}", state[name]) is None
+                ):
+                    raise ValueError(f"Checkpoint requires a SHA-256 {name}")
+            if state["recipe_fingerprint"] != resolved.resume_fingerprint():
+                raise RecipeValidationError(
+                    "Checkpoint recipe does not match the current resolved recipe; "
+                    "non-budget changes require a new run"
+                )
+            if isinstance(self.source, TrainableSource) != (
+                state["source_snapshot"] is not None
+            ):
+                raise CapabilityMismatchError(
+                    "Checkpoint trainable source does not match the current source"
+                )
+            # Validate on a disposable tracker, never on the live budget.
+            if type(state["budget"]) is not dict:
+                raise ValueError("Checkpoint budget must be a mapping")
+            checked_budget = ComputeBudgetTracker(resolved.budget, clock=lambda: 0.0)
+            checked_budget.load_state_dict(state["budget"])
+            if checked_budget.steps != completed:
+                raise ValueError(
+                    "Checkpoint completed_steps disagrees with budget steps"
+                )
+            for name in ("source_state", "optimizer_state", "rng"):
+                if (
+                    type(state[name]) is not str
+                    or type(loads_plain(state[name])) is not dict
+                ):
+                    raise ValueError(f"Checkpoint {name} must encode a plain mapping")
+            rng = loads_plain(state["rng"])
+            if set(rng) != {"random", "numpy", "torch"}:
+                raise ValueError("Checkpoint RNG requires random, numpy, and torch")
+            random.Random().setstate(rng["random"])
+            np.random.RandomState(0).set_state(rng["numpy"])
+            if rng["torch"] is not None:
+                tensor_state = rng["torch"]
+                if (
+                    type(tensor_state) is not np.ndarray
+                    or tensor_state.dtype != np.dtype("uint8")
+                    or tensor_state.ndim != 1
+                ):
+                    raise ValueError("Checkpoint Torch RNG must be a uint8 vector")
+                if importlib.util.find_spec("torch") is None:
+                    raise RecipeValidationError(
+                        "Checkpoint contains Torch RNG state; install torch to resume"
+                    )
+                torch = importlib.import_module("torch")
+                try:
+                    torch.Generator(device="cpu").set_state(
+                        torch.from_numpy(tensor_state.copy())
+                    )
+                except RuntimeError as exc:
+                    raise RecipeValidationError(
+                        f"Invalid checkpoint Torch RNG state: {exc}"
+                    ) from exc
+            for name in ("learner_snapshot", "source_snapshot"):
+                snapshot = state[name]
+                if name == "source_snapshot" and snapshot is None:
+                    continue
+                if type(snapshot) is not dict or type(snapshot.get("path")) is not str:
+                    raise ValueError(f"Checkpoint {name} must contain a snapshot path")
+                reference = _snapshot_ref(snapshot, checkpoint)
+                if type(reference.metadata) is not dict:
+                    raise ValueError(f"Checkpoint {name} metadata must be a mapping")
+            try:
+                self.store._validate_state(state["store"])
+            except FileNotFoundError as exc:
+                raise RecipeValidationError(
+                    "Checkpoints are bound to their owning run directory's store; "
+                    f"{exc}"
+                ) from exc
+            conflicts = sorted(
+                candidate.name
+                for candidate in (self.run_dir / "checkpoints").glob("step_*")
+                if candidate.is_dir()
+                and (match := re.fullmatch(r"step_(\d{6,})", candidate.name))
+                and int(match.group(1)) > completed
+            )
+            if conflicts:
+                raise RecipeValidationError(
+                    "Cannot rewind over conflicting future checkpoints: "
+                    + ", ".join(conflicts)
+                    + "; resume the latest checkpoint or start a new run"
+                )
+        except (KeyError, TypeError, ValueError, FileNotFoundError) as exc:
+            raise RecipeValidationError(
+                f"Invalid checkpoint {checkpoint}: {exc}"
+            ) from exc
+
     def _load_checkpoint(self, checkpoint: Path) -> dict[str, Any]:
+        self.preflight_resume(checkpoint)
         state = json.loads((checkpoint / "state.json").read_text())
-        if not isinstance(state, dict) or state.get("version") != 1:
-            raise ValueError("Loop checkpoint requires version=1")
         completed = state["completed_steps"]
-        if type(completed) is not int or completed < 0:
-            raise ValueError(
-                "Checkpoint completed_steps must be a non-negative integer"
-            )
-        if state["budget"]["steps"] != completed:
-            raise ValueError("Checkpoint completed_steps disagrees with budget steps")
         trajectory = state["trajectory_key"]
-        if trajectory is not None and not isinstance(trajectory, str):
-            raise ValueError("Checkpoint trajectory_key must be a string or None")
         source_trajectory = state["source_trajectory_key"]
-        if source_trajectory is not None and not isinstance(source_trajectory, str):
-            raise ValueError(
-                "Checkpoint source_trajectory_key must be a string or None"
-            )
         learner_ref = _snapshot_ref(state["learner_snapshot"], checkpoint)
         source_snapshot = state["source_snapshot"]
         source_ref = (

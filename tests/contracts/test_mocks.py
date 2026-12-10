@@ -7,6 +7,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -44,7 +45,7 @@ from litl.testing import (
     SourceContractTests,
     TrainableSourceContractTests,
 )
-from litl.testing.contracts import _assert_plain
+from litl.testing.contracts import _assert_persistable, _assert_plain
 
 
 class Config(BaseModel):
@@ -112,7 +113,11 @@ class MockSource:
         return GenerationResult(batch, generated_tokens=2 * spec.n, flops=None)
 
     def state_dict(self) -> dict[str, Any]:
-        return {"cursor": self.cursor, "weight": self.weight.copy(), "config": Config()}
+        return {
+            "cursor": self.cursor,
+            "weight": self.weight.copy(),
+            "config": Config().model_dump(),
+        }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         self.cursor = state["cursor"]
@@ -130,13 +135,19 @@ class MockTrainableSource(MockSource):
         self.weight += sum(update.advantages)
         return UpdateResult(12.0, {"gain": float(sum(update.advantages))})
 
+    def state_dict(self) -> dict[str, Any]:
+        return {"cursor": self.cursor, "config": Config().model_dump()}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.cursor = state["cursor"]
+
     def snapshot(self, output_dir: Path) -> CheckpointRef:
         ref = CheckpointRef(output_dir / "source")
-        self.checkpoints[ref.path] = deepcopy(self.state_dict())
+        self.checkpoints[ref.path] = {"weight": self.weight.copy()}
         return ref
 
     def restore(self, checkpoint: CheckpointRef) -> None:
-        self.load_state_dict(deepcopy(self.checkpoints[checkpoint.path]))
+        self.weight = self.checkpoints[checkpoint.path]["weight"].copy()
 
 
 class HookFailure(RuntimeError):
@@ -740,3 +751,138 @@ def test_hook_isolation_requires_hook_result(
     monkeypatch.setattr(contract, "_probe", probe)
     with pytest.raises(AssertionError, match="Requested hook result is missing"):
         contract.test_learner_hook_isolation(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.longdouble(1.0),
+        np.float32(1.0),
+        np.int64(3),
+        np.array([], dtype=np.float32),
+        np.array([(1, 2.0)], dtype=[("count", "i8"), ("score", "f4")]),
+    ],
+)
+def test_plain_numpy_values_are_persistable(value: Any) -> None:
+    _assert_plain(value)
+    _assert_persistable(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.array(["plain text"], dtype=object),
+        np.array([("plain text",)], dtype=[("text", object)]),
+        np.array([("plain text",)], dtype=[("text", object)])[0],
+    ],
+)
+def test_plain_rejects_all_object_containing_numpy_values(value: Any) -> None:
+    with pytest.raises(AssertionError, match="without object references"):
+        _assert_plain(value)
+
+
+@pytest.mark.parametrize(
+    "value", [Config(), SamplingParams(), np.array([1], dtype=object)]
+)
+@pytest.mark.parametrize(
+    "surface",
+    ["payload", "metadata", "provenance_metadata", "source", "optimizer", "probe"],
+)
+def test_persisted_contract_surfaces_reject_unserializable_values(
+    monkeypatch: pytest.MonkeyPatch, surface: str, value: Any
+) -> None:
+    if surface in {"payload", "metadata", "provenance_metadata"}:
+        example = examples()[0]
+        if surface == "payload":
+            example = replace(example, payload={"bad": value})
+        elif surface == "metadata":
+            example = replace(example, metadata={"bad": value})
+        else:
+            example = replace(
+                example,
+                provenance=replace(example.provenance, metadata={"bad": value}),
+            )
+        src = MockSource()
+        result = GenerationResult((example,))
+        monkeypatch.setattr(src, "generate", lambda spec, *, seed: result)
+        source_contract = TestSource()
+        monkeypatch.setattr(source_contract, "make_source", lambda: src)
+        check = source_contract.test_source_generation
+    elif surface == "source":
+        src = MockSource()
+        monkeypatch.setattr(src, "state_dict", lambda: {"bad": value})
+        source_contract = TestSource()
+        monkeypatch.setattr(source_contract, "make_source", lambda: src)
+        check = source_contract.test_source_plain_state
+    elif surface == "optimizer":
+        optimizer = MockOptimizer()
+        monkeypatch.setattr(optimizer, "state_dict", lambda: {"bad": value})
+        optimizer_contract = TestOptimizer()
+        monkeypatch.setattr(optimizer_contract, "make_optimizer", lambda: optimizer)
+        check = optimizer_contract.test_optimizer_state_round_trip
+    else:
+        result_artifacts = replace(artifacts(), hook_results={"bad": value})
+        learner_contract = TestStatelessLearner()
+        monkeypatch.setattr(
+            learner_contract, "_probe", lambda learner: result_artifacts
+        )
+        check = learner_contract.test_learner_probe
+    with pytest.raises(AssertionError, match="codec|without object references"):
+        check()
+
+
+def test_hook_results_must_be_persistable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    contract = TestStatelessLearner()
+    original_probe = contract._probe
+
+    def probe(learner: Learner, hooks: tuple[HookSpec, ...] = ()) -> ProbeArtifacts:
+        result = original_probe(learner, hooks)
+        if hooks:
+            result.hook_results[hooks[0].name] = Config()
+        return result
+
+    monkeypatch.setattr(contract, "_probe", probe)
+    with pytest.raises(AssertionError, match="plain-value codec"):
+        contract.test_learner_hook_isolation(tmp_path)
+
+
+def test_trainable_checkpoint_requires_control_state_restore(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    src = MockTrainableSource()
+    monkeypatch.setattr(src, "load_state_dict", lambda state: None)
+    contract = TestTrainableSource()
+    monkeypatch.setattr(contract, "make_source", lambda: src)
+    with pytest.raises(AssertionError, match="Values changed"):
+        contract.test_trainable_source_checkpoint(tmp_path)
+
+
+@pytest.mark.parametrize("mutate_during", [None, "baseline", "hook"])
+@pytest.mark.parametrize("contract_type", [TestStatelessLearner, TestStatefulLearner])
+def test_optional_backend_rng_capture(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    contract_type: type[TestStatelessLearner],
+    mutate_during: str | None,
+) -> None:
+    contract = contract_type()
+    assert contract.capture_backend_rng_state() is None
+    backend_rng = np.random.default_rng(71)
+    monkeypatch.setattr(
+        contract, "capture_backend_rng_state", lambda: backend_rng.bit_generator.state
+    )
+    original_probe = contract._probe
+
+    def probe(learner: Learner, hooks: tuple[HookSpec, ...] = ()) -> ProbeArtifacts:
+        if mutate_during == ("hook" if hooks else "baseline"):
+            backend_rng.random()
+        return original_probe(learner, hooks)
+
+    monkeypatch.setattr(contract, "_probe", probe)
+    if mutate_during is None:
+        contract.test_learner_hook_isolation(tmp_path)
+    else:
+        with pytest.raises(AssertionError, match="Values changed"):
+            contract.test_learner_hook_isolation(tmp_path)

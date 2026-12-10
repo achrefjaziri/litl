@@ -1320,10 +1320,257 @@ def test_resume_rejects_invalid_source_trajectory_key(
     state = json.loads(state_path.read_text())
     state["source_trajectory_key"] = invalid_key
     state_path.write_text(json.dumps(state))
-    resumed = _harness(tmp_path, config=BudgetConfig(max_steps=2))
-    with pytest.raises(ValueError, match="source_trajectory_key"):
+    resumed = _harness(tmp_path, config=BudgetConfig(max_steps=2), checkpoint_every=1)
+    with pytest.raises(RecipeValidationError, match="source_trajectory_key"):
         resumed.driver.run(resume_from=checkpoint)
     assert resumed.source.restores == resumed.learner.restores == 0
+
+
+def test_generation_cache_replays_cursor_across_warm_run(tmp_path: Path) -> None:
+    harness = _harness(tmp_path, trainable=False, update=False)
+    specs = [GenerationSpec(f"cursor-{step}", n=2) for step in range(3)]
+    first = [harness.driver._generate(spec, 17) for spec in specs]
+    assert harness.source.cursor == 6
+    harness.source.cursor = 0
+    second = [harness.driver._generate(spec, 17) for spec in specs]
+    assert second == first
+    assert harness.source.cursor == 6
+    assert len(harness.source.generated) == 3
+    assert harness.source.restores == 3
+    states = [
+        loads_plain(path.read_text())["post_source_state"]
+        for path in (tmp_path / "cache").glob("generation-*.json")
+    ]
+    assert sorted(state["cursor"] for state in states) == [2, 4, 6]
+
+
+def test_generation_hit_copies_post_source_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = _harness(tmp_path, trainable=False, update=False)
+    state: dict[str, Any] = {"cursor": 1, "nested": [2]}
+    cached = CachedGeneration(("seed",), 0, 0.0, post_source_state=state)
+
+    def hit(key: str, *, is_deterministic: bool = True) -> CachedGeneration:
+        return cached
+
+    def restore(value: dict[str, Any]) -> None:
+        harness.source.cursor = value["cursor"]
+        value["nested"].append(99)
+
+    monkeypatch.setattr(harness.driver.cache, "get_generation", hit)
+    monkeypatch.setattr(harness.source, "load_state_dict", restore)
+    harness.driver._generate(GenerationSpec("hit", 1), 17)
+    assert state == {"cursor": 1, "nested": [2]}
+    assert harness.source.cursor == 1
+
+
+class DefaultScaleConfig(MockConfig):
+    scale: float = 1.0
+
+
+class ChangedScaleConfig(MockConfig):
+    scale: float = 7.0
+
+
+def test_direct_driver_resolves_defaults_in_generation_and_probe_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = _harness(tmp_path, trainable=False, update=False)
+    generation_keys: list[str] = []
+    probe_keys: list[str] = []
+
+    def miss_generation(
+        key: str, *, is_deterministic: bool = True
+    ) -> CachedGeneration | None:
+        generation_keys.append(key)
+        return None
+
+    def miss_probe(key: str, *, is_deterministic: bool = True) -> ProbeArtifacts | None:
+        probe_keys.append(key)
+        return None
+
+    monkeypatch.setattr(harness.driver.cache, "get_generation", miss_generation)
+    monkeypatch.setattr(harness.driver.cache, "get_probe", miss_probe)
+    monkeypatch.setattr(harness.learner, "mode", ProbeMode.STATELESS)
+    fingerprints = []
+    for schema in (DefaultScaleConfig, ChangedScaleConfig):
+        monkeypatch.setattr(type(harness.source), "config_schema", schema)
+        monkeypatch.setattr(type(harness.learner), "config_schema", schema)
+        # A new empty store prevents ID collisions while keeping cache inputs fixed.
+        harness.driver.store = ExampleStore(tmp_path / schema.__name__)
+        harness.source.cursor = 0
+        harness.driver._generate(GenerationSpec("defaults", 1), 17)
+        harness.driver._probe(
+            (Example("fixed", {"features": [0.25, 0.5]}, Provenance("fixed", 17)),),
+            {},
+            17,
+            ArtifactRequest(),
+        )
+        resolved = harness.driver._resolved_recipe()
+        assert resolved.source.params == {"scale": schema().model_dump()["scale"]}
+        fingerprints.append(resolved.resume_fingerprint())
+    assert generation_keys[0] != generation_keys[1]
+    assert probe_keys[0] != probe_keys[1]
+    assert fingerprints[0] != fingerprints[1]
+    assert harness.driver.recipe.source.params == {}
+    assert harness.driver.recipe.learner.params == {}
+
+
+def _run_files(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+@pytest.mark.parametrize("field", ["seed", "source", "learner", "signal", "optimizer"])
+def test_resume_rejects_nonbudget_changes_without_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    first = _harness(tmp_path, config=BudgetConfig(max_steps=1), checkpoint_every=1)
+    checkpoint = first.driver.run().last_checkpoint
+    assert checkpoint is not None
+    resumed = _harness(tmp_path, config=BudgetConfig(max_steps=2), checkpoint_every=1)
+    if field == "seed":
+        data = resumed.driver.recipe.model_dump()
+        data["loop"]["seed"] += 1
+        resumed.driver.recipe = RecipeConfig.model_validate(data)
+    else:
+        # Changed *defaults*, with the input recipe and plugin version unchanged.
+        monkeypatch.setattr(
+            type(getattr(resumed.driver, field)), "config_schema", ChangedScaleConfig
+        )
+    before = _run_files(tmp_path)
+    source_state = deepcopy(resumed.source.state_dict())
+    optimizer_state = deepcopy(resumed.optimizer.state_dict())
+    budget = deepcopy(resumed.budget.state_dict())
+    for operation in (resumed.driver.preflight_resume, resumed.driver._load_checkpoint):
+        with pytest.raises(RecipeValidationError, match="non-budget.*new run"):
+            operation(checkpoint)
+        assert _run_files(tmp_path) == before
+        assert resumed.source.state_dict() == source_state
+        assert resumed.optimizer.state_dict() == optimizer_state
+        assert resumed.budget.state_dict() == budget
+        assert resumed.source.restores == resumed.learner.restores == 0
+        assert resumed.observer.starts == resumed.observer.ends == []
+
+
+def test_resume_budget_extension_preserves_identity(tmp_path: Path) -> None:
+    first = _harness(tmp_path, config=BudgetConfig(max_steps=1), checkpoint_every=1)
+    checkpoint = first.driver.run().last_checkpoint
+    assert checkpoint is not None
+    state = json.loads((checkpoint / "state.json").read_text())
+    resolved = first.driver._resolved_recipe()
+    assert state["recipe_fingerprint"] == resolved.resume_fingerprint()
+    assert state["recipe_canonical_hash"] == resolved.canonical_hash()
+    resumed = _harness(tmp_path, config=BudgetConfig(max_steps=2), checkpoint_every=1)
+    before = _run_files(tmp_path)
+    rng = dumps_plain((random.getstate(), np.random.get_state()))
+    resumed.driver.preflight_resume(checkpoint)
+    assert _run_files(tmp_path) == before
+    assert rng == dumps_plain((random.getstate(), np.random.get_state()))
+    assert resumed.driver.run(resume_from=checkpoint).completed_steps == 2
+    assert resumed.driver.last_checkpoint is not None
+    final = json.loads((resumed.driver.last_checkpoint / "state.json").read_text())
+    assert final["recipe_fingerprint"] == state["recipe_fingerprint"]
+    assert final["recipe_canonical_hash"] != state["recipe_canonical_hash"]
+
+
+def test_resume_future_checkpoints_rejected_before_rewind(tmp_path: Path) -> None:
+    first = _harness(tmp_path, config=BudgetConfig(max_steps=3), checkpoint_every=1)
+    first.driver.run()
+    # Staging directories are not completed checkpoints and should not be listed.
+    (tmp_path / "checkpoints" / "step_000004.tmp").mkdir()
+    resumed = _harness(tmp_path, config=BudgetConfig(max_steps=4), checkpoint_every=1)
+    before = _run_files(tmp_path)
+    with pytest.raises(RecipeValidationError, match="step_000002, step_000003"):
+        resumed.driver.run(resume_from=tmp_path / "checkpoints" / "step_000001")
+    assert _run_files(tmp_path) == before
+    assert resumed.budget.steps == 0
+    assert resumed.source.restores == resumed.learner.restores == 0
+    assert resumed.observer.starts == resumed.observer.ends == []
+    resumed.driver.preflight_resume(tmp_path / "checkpoints" / "step_000003")
+
+
+def test_resume_preflight_requires_owning_store_without_creating_output(
+    tmp_path: Path,
+) -> None:
+    first = _harness(
+        tmp_path / "owner", config=BudgetConfig(max_steps=1), checkpoint_every=1
+    )
+    checkpoint = first.driver.run().last_checkpoint
+    assert checkpoint is not None
+    other = tmp_path / "other"
+    first.driver.run_dir = other
+    first.driver.store = ExampleStore(other / "store", initialize=False)
+    before = _run_files(tmp_path)
+    with pytest.raises(RecipeValidationError, match="owning run directory's store"):
+        first.driver.run(resume_from=checkpoint)
+    assert not other.exists()
+    assert _run_files(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    "damage,match",
+    [
+        ("json", "Invalid checkpoint"),
+        ("fingerprint", "recipe_fingerprint"),
+        ("canonical_hash", "recipe_canonical_hash"),
+        ("budget", "budget steps"),
+        ("source_state", "source_state"),
+        ("rng", "RNG"),
+        ("torch_rng", "Torch RNG"),
+        ("torch_missing", "install torch to resume"),
+        ("snapshot", "Missing slot checkpoint"),
+        ("source_capability", "trainable source"),
+        ("shard", "owning run directory's store"),
+    ],
+)
+def test_resume_preflight_validates_checkpoint_without_side_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str, match: str
+) -> None:
+    first = _harness(tmp_path, config=BudgetConfig(max_steps=1), checkpoint_every=1)
+    checkpoint = first.driver.run().last_checkpoint
+    assert checkpoint is not None
+    resumed = _harness(tmp_path, config=BudgetConfig(max_steps=2), checkpoint_every=1)
+    state_path = checkpoint / "state.json"
+    state = json.loads(state_path.read_text())
+    if damage == "fingerprint":
+        del state["recipe_fingerprint"]
+    elif damage == "canonical_hash":
+        state["recipe_canonical_hash"] = "invalid"
+    elif damage == "budget":
+        state["budget"]["steps"] += 1
+    elif damage == "source_state":
+        state["source_state"] = dumps_plain([])
+    elif damage == "rng":
+        state["rng"] = dumps_plain({})
+    elif damage == "torch_rng":
+        rng = loads_plain(state["rng"])
+        rng["torch"] = [1, 2]
+        state["rng"] = dumps_plain(rng)
+    elif damage == "torch_missing":
+        rng = loads_plain(state["rng"])
+        rng["torch"] = np.zeros(16, dtype=np.uint8)
+        state["rng"] = dumps_plain(rng)
+        monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    elif damage == "snapshot":
+        state["learner_snapshot"]["path"] = "absent"
+    elif damage == "source_capability":
+        state["source_snapshot"] = None
+    elif damage == "shard":
+        location = next(iter(state["store"]["ids"].values()))
+        location["shard"] = "absent.parquet"
+    state_path.write_text("{" if damage == "json" else json.dumps(state))
+    before = _run_files(tmp_path)
+    with pytest.raises(RecipeValidationError, match=match):
+        resumed.driver._load_checkpoint(checkpoint)
+    assert _run_files(tmp_path) == before
+    assert resumed.budget.steps == 0
+    assert resumed.source.restores == resumed.learner.restores == 0
+    assert resumed.observer.starts == resumed.observer.ends == []
 
 
 @pytest.mark.parametrize(
