@@ -500,7 +500,7 @@ assert not any(name == "torch" or name.startswith("torch.") for name in sys.modu
 @pytest.mark.parametrize(
     ("name", "field"),
     (
-        ("Learner", "mode"),
+        ("Learner", "config_schema"),
         ("Observer", "config_schema"),
         ("RLEnvironment", "config_schema"),
     ),
