@@ -3,6 +3,12 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_torch_tests:
+        description: Run the full suite with optional PyTorch dependencies
+        type: boolean
+        default: false
 
 jobs:
   check:
@@ -13,5 +19,24 @@ jobs:
         with:
           python-version: "3.11"
       - uses: astral-sh/setup-uv@v5
-      - name: Install dependencies and check
-        run: uv sync --all-groups && make check
+      - name: Install core dependencies and check
+        env:
+          PYTEST_ADDOPTS: >-
+            --ignore=tests/unit/test_hf_source.py
+            --ignore=tests/unit/test_hf_learner.py
+        run: |
+          uv sync --all-groups
+          uv run python -c "import importlib.util; assert importlib.util.find_spec('torch') is None"
+          make check
+
+  torch:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_torch_tests }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v5
+      - name: Install PyTorch dependencies and check the full suite
+        run: uv sync --all-groups --extra torch && make check
