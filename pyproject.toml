@@ -20,6 +20,9 @@ litl = "litl.cli:main"
 [project.entry-points."litl.sources"]
 hf = "litl.sources.hf:HFSource"
 
+[project.entry-points."litl.learners"]
+hf = "litl.learners.hf:HFLearner"
+
 [project.optional-dependencies]
 torch = [
     "torch>=2.6,<3",
