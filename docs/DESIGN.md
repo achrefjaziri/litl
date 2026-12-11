@@ -50,6 +50,10 @@ graph-lifetime tests.
 Configuration, storage, execution, and telemetry APIs live in their named modules;
 `__all__` defines each public surface, and `_...` helpers are internal. Importing
 `litl.core` does not load NumPy, PyArrow, Torch, or runtime orchestration modules.
+CLI import, help, and argument-error handling use only the standard library.
+Core interfaces, Pydantic, and the default plugin registry load only after
+successful argument parsing selects search; an explicitly supplied registry
+retains the same search behavior.
 
 The driver alone resolves store IDs, generates examples, and updates source
 weights. Steps are zero-based; intervals and checkpoint names count completed

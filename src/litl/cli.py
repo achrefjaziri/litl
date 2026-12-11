@@ -11,11 +11,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from litl.core.errors import LitlError, RecipeValidationError
-from litl.core.registry import PluginRegistry, SlotKind, default_registry
-
 if TYPE_CHECKING:
     from pydantic import BaseModel
+
+    from litl.core.registry import PluginRegistry
 
 
 __all__ = [
@@ -49,10 +48,12 @@ def _search(args: argparse.Namespace, registry: PluginRegistry) -> int:
     from litl.core.budget import ComputeBudgetTracker
     from litl.core.cache import ContentAddressedCache
     from litl.core.config import RecipeConfig, load_recipe
+    from litl.core.errors import RecipeValidationError
     from litl.core.interfaces import Learner, Observer, Optimizer, Signal, Source
     from litl.core.loop import LoopDriver
     from litl.core.manifest import _git_state, write_manifest
     from litl.core.observers import JsonlObserver
+    from litl.core.registry import SlotKind
     from litl.core.store import ExampleStore, _json_text
 
     validated = load_recipe(args.recipe, overrides=args.overrides, registry=registry)
@@ -148,7 +149,7 @@ def _search(args: argparse.Namespace, registry: PluginRegistry) -> int:
 
 
 def main(
-    argv: Sequence[str] | None = None, *, registry: PluginRegistry = default_registry
+    argv: Sequence[str] | None = None, *, registry: PluginRegistry | None = None
 ) -> int:
     """Parse search arguments and run/resume a validated recipe.
 
@@ -156,7 +157,7 @@ def main(
     fields) and always attaches built-in JSONL telemetry. --resume accepts a
     checkpoint or the latest completed checkpoint under a run directory. Without
     --out, resume writes to the checkpoint's owning run; new runs use runs/<uuid>.
-    Runtime storage/execution dependencies load only after argument parsing.
+    Core and runtime dependencies load only after successful argument parsing.
 
     Manifests use schema-resolved plugin defaults. Non-finite recipe values fail
     validation with RecipeValidationError before any run output is written.
@@ -171,7 +172,8 @@ def main(
 
     Args:
         argv: Arguments excluding the executable; None reads sys.argv[1:].
-        registry: Plugin registry for recipe validation and construction.
+        registry: Plugin registry for recipe validation and construction; None
+            resolves the default registry after argument parsing.
 
     Returns:
         0 on success; 1 after printing LitlError or FileNotFoundError to stderr.
@@ -199,6 +201,11 @@ def main(
         "--resume", type=Path, help="Checkpoint directory or owning run directory"
     )
     args = parser.parse_args(argv)
+    from litl.core.errors import LitlError
+    from litl.core.registry import default_registry
+
+    if registry is None:
+        registry = default_registry
     try:
         return _search(args, registry)
     except (LitlError, FileNotFoundError) as exc:

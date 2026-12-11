@@ -1270,6 +1270,69 @@ assert not any(name.split(".")[0] in blocked for name in sys.modules)
     assert "usage:" in result.stdout.lower()
 
 
+@pytest.mark.parametrize(
+    "arguments,expected_exit",
+    [
+        pytest.param(None, None, id="import"),
+        pytest.param(["--help"], 0, id="root-help"),
+        pytest.param(["search", "--help"], 0, id="search-help"),
+        pytest.param(["search"], 2, id="invalid-syntax"),
+    ],
+)
+def test_cli_import_and_argument_parsing_do_not_load_runtime(
+    arguments: list[str] | None, expected_exit: int | None
+) -> None:
+    """Help and parser errors must finish before core/plugin dependencies load."""
+    script = f"""
+import importlib.abc
+import sys
+
+blocked = (
+    "litl.core", "pydantic", "pyarrow", "numpy", "torch", "transformers",
+    "safetensors",
+)
+attempted = []
+
+def is_blocked(name):
+    return any(name == root or name.startswith(root + ".") for root in blocked)
+
+assert not any(is_blocked(name) for name in sys.modules)
+
+class NoRuntime(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if is_blocked(fullname):
+            attempted.append(fullname)
+            raise AssertionError("Unexpected CLI runtime import: " + fullname)
+        return None
+
+sys.meta_path.insert(0, NoRuntime())
+from litl.cli import main
+
+arguments = {arguments!r}
+if arguments is not None:
+    try:
+        main(arguments)
+    except SystemExit as error:
+        assert error.code == {expected_exit!r}, error.code
+    else:
+        raise AssertionError("Argument parsing must exit before runtime loading")
+
+assert attempted == []
+assert not any(is_blocked(name) for name in sys.modules)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    if arguments is not None:
+        output = result.stdout if expected_exit == 0 else result.stderr
+        assert "usage:" in output.lower()
+
+
 def test_hf_recipe_validation_and_inspection_without_optional_ml_backends(
     tmp_path: Path,
 ) -> None:
