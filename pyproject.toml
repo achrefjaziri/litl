@@ -17,8 +17,15 @@ dependencies = [
 [project.scripts]
 litl = "litl.cli:main"
 
+[project.entry-points."litl.sources"]
+hf = "litl.sources.hf:HFSource"
+
 [project.optional-dependencies]
-torch = []
+torch = [
+    "torch>=2.6,<3",
+    "transformers>=4.57,<5",
+    "safetensors>=0.5,<1",
+]
 vllm = []
 trl = []
 distilabel = []
