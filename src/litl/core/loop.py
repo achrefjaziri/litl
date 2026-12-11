@@ -143,7 +143,7 @@ class LoopDriver:
         2. Call optimizer.ask(ctx).
         3. Resolve eval_example_ids and merge with fixed eval_batches["buffer"].
         4. Resolve generation cache, or source.generate then store.put_batch.
-        5. Request signal artifacts and probe the learner (or reuse stateless cache).
+        5. Request signal artifacts; train_step or probe according to loop.probe_mode.
         6. Call signal.compute(artifacts, ctx).
         7. Call optimizer.tell(spec, generated_ids, signal).
         8. Resolve a directive into WeightUpdate and update a TrainableSource;
@@ -154,9 +154,9 @@ class LoopDriver:
 
     Generation cache hits require all IDs in the current store view and replay
     cached post-generation source control state when available. Deterministic
-    STATELESS probes may reuse artifacts; STATEFUL probes always run and chain
+    STATELESS probes may reuse artifacts; STATEFUL train_step calls always run and chain
     trajectory_key. Successful source updates independently chain
-    source_trajectory_key, even with stateless learners. Both keys participate in
+    source_trajectory_key, even with stateless probing. Both keys participate in
     generation configuration, preventing stale reuse across shared-cache runs.
 
     Cache keys and resume fingerprints resolve recipe params against runtime
@@ -373,16 +373,16 @@ class LoopDriver:
         config = {
             "learner": self._resolved_recipe().learner.model_dump(mode="json"),
             "steps": self.recipe.loop.probe_steps,
-            "mode": self.learner.mode.value,
+            "mode": self.recipe.loop.probe_mode.value,
             "eval_hash": eval_hash,
             "pre_eval_losses": request.pre_eval_losses,
             "post_eval_losses": request.post_eval_losses,
             "train_loss_curve": request.train_loss_curve,
         }
         version = getattr(self.learner, "cache_version", "1")
-        if self.learner.mode == ProbeMode.STATEFUL:
+        if self.recipe.loop.probe_mode is ProbeMode.STATEFUL:
             # Cached artifacts cannot substitute for a persistent weight transition.
-            artifacts = self.learner.probe(
+            artifacts = self.learner.train_step(
                 examples,
                 eval_batches=eval_batches,
                 steps=self.recipe.loop.probe_steps,

@@ -6,8 +6,8 @@ Persisted payloads, control state, and hook results must round-trip through
 dumps_plain/loads_plain: convert Pydantic models to plain containers, avoid
 object-containing NumPy dtypes (arrays and scalars), and define persisted enums
 in importable modules, not __main__. Framework weights belong in snapshot()/restore()
-files; state_dict()/load_state_dict() own plain control state. Learner has no
-state_dict method.
+files; state_dict()/load_state_dict() own plain control state. Learner snapshots
+also include their control state for driver-owned checkpoint restoration.
 
 For mypy --strict, annotate plugin class metadata explicitly:
     capabilities: ClassVar[frozenset[Capability]]
@@ -38,6 +38,7 @@ __all__ = [
     "CheckpointRef",
     "DatasetRef",
     "EvalEvent",
+    "EvalResult",
     "Evaluator",
     "Example",
     "GenerationResult",
@@ -78,10 +79,10 @@ class Capability(StrEnum):
 
 
 class ProbeMode(StrEnum):
-    """Whether training changes persist after a learner probe.
+    """Loop-owned routing between persistent training and rollback probes.
 
-    STATELESS resets weights between probes; STATEFUL retains the transition and
-    must execute every probe even when matching artifacts are cached.
+    STATELESS calls probe() and may cache deterministic artifacts. STATEFUL calls
+    train_step() on every step, preserving the learner's weight transition.
     """
 
     STATELESS = "stateless"
@@ -317,12 +318,28 @@ class ArtifactRequest:
 
 
 @dataclass(frozen=True)
+class EvalResult:
+    """Detached evaluation losses and nullable forward FLOPs.
+
+    per_example_losses follows input order. For causal models, loss is the
+    token-weighted batch mean, not the unweighted mean of example losses.
+    None FLOPs means unknown; 0.0 means known zero work.
+    """
+
+    loss: float
+    per_example_losses: tuple[float, ...]
+    flops: float | None
+
+
+@dataclass(frozen=True)
 class ProbeArtifacts:
     """Detached probe measurements with explicit evaluation timing and compute.
 
     Loss mappings use evaluation batch names; train_loss_curve follows training
     order. learner_steps counts updates, not examples. FLOPs None means unknown;
     0.0 means known zero work. hook_results must hold no live tensors or graphs.
+    train_flops and eval_flops describe model work independently of total flops;
+    unknown hook work keeps the total unknown even when both components are known.
     """
 
     pre_eval_losses: dict[str, float] = field(default_factory=dict)
@@ -331,6 +348,8 @@ class ProbeArtifacts:
     hook_results: dict[str, Any] = field(default_factory=dict)
     flops: float | None = None
     learner_steps: int = 0
+    train_flops: float | None = None
+    eval_flops: float | None = None
 
 
 @dataclass(frozen=True)
@@ -465,15 +484,20 @@ class TrainableSource(Source, Protocol):
 
 @runtime_checkable
 class Learner(Protocol):
-    """Probe examples with detached outputs and plugin-owned on-disk weights.
+    """Evaluate, probe, or train with detached outputs and plugin-owned weights.
 
-    STATELESS probes reset weights; STATEFUL probes persist updates. Honor requested
-    measurements and HookSpec cleanup, even when a hook fails. Do not retain store
+    evaluate() preserves training state. probe() always rolls back weights,
+    optimizer, and control state, including on failure. train_step() persists
+    updates. LoopConfig.probe_mode chooses the driver's verb. Honor requested
+    measurements and HookSpec cleanup, even on failure. Do not retain store
     handles, expose tensors, or advance unrelated global RNG streams.
     """
 
-    mode: ClassVar[ProbeMode]
     config_schema: ClassVar[type[BaseModel]]
+
+    def evaluate(self, examples: tuple[Example, ...]) -> EvalResult:
+        """Measure losses without changing learner state, module modes, or RNG."""
+        ...
 
     def probe(
         self,
@@ -484,7 +508,7 @@ class Learner(Protocol):
         steps: int,
         seed: int,
     ) -> ProbeArtifacts:
-        """Train for steps updates and measure requested pre/post evaluation losses.
+        """Temporarily train for steps updates and always restore the starting state.
 
         Args:
             examples: Training batch resolved by the driver.
@@ -497,6 +521,31 @@ class Learner(Protocol):
             Detached measurements, actual update count, and FLOPs (None if unknown).
             All hook graphs and handles must be released before returning or raising.
         """
+        ...
+
+    def train_step(
+        self,
+        examples: tuple[Example, ...],
+        *,
+        eval_batches: dict[str, tuple[Example, ...]],
+        request: ArtifactRequest,
+        steps: int,
+        seed: int,
+    ) -> ProbeArtifacts:
+        """Persist updates and return the same measurements as probe().
+
+        Run requested hooks before the final inner update. Clean up gradients,
+        module modes, hooks, and graphs on every exit. Prior successful updates
+        may remain if a later update fails; use probe() for guaranteed rollback.
+        """
+        ...
+
+    def state_dict(self) -> dict[str, Any]:
+        """Return persistable plain control state, with framework state in snapshots."""
+        ...
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore validated plain control state without replacing framework weights."""
         ...
 
     def snapshot(self, output_dir: Path) -> CheckpointRef:

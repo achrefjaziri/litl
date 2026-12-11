@@ -37,7 +37,7 @@ CPU isolation; backend-specific tests must additionally verify graph release.
 
 import math
 import random
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import FrozenInstanceError, fields, is_dataclass
@@ -54,6 +54,7 @@ from litl.core.interfaces import (
     Capability,
     CheckpointRef,
     EvalEvent,
+    EvalResult,
     Example,
     GenerationResult,
     GenerationSpec,
@@ -63,7 +64,6 @@ from litl.core.interfaces import (
     Observer,
     Optimizer,
     ProbeArtifacts,
-    ProbeMode,
     Provenance,
     SamplingParams,
     Signal,
@@ -359,7 +359,7 @@ class TrainableSourceContractTests(SourceContractTests):
 
 @pytest.mark.usefixtures("deterministic_cpu")
 class LearnerContractTests:
-    """Verify probes, state/reset behavior, snapshots, and observable hook isolation.
+    """Verify all three verbs, snapshots, and observable hook isolation on one fixture.
 
     Override required factories/capture helpers below; provide deterministic_cpu
     in the calling test suite. Isolation hooks must execute and return detached
@@ -466,18 +466,63 @@ class LearnerContractTests:
             ),
         )
 
+    def _train_step(
+        self, learner: Learner, hooks: tuple[HookSpec, ...] = ()
+    ) -> ProbeArtifacts:
+        return learner.train_step(
+            self.make_probe_examples(),
+            eval_batches=self.make_eval_batches(),
+            steps=2,
+            seed=17,
+            request=ArtifactRequest(
+                pre_eval_losses=True,
+                post_eval_losses=True,
+                train_loss_curve=True,
+                hooks=hooks,
+            ),
+        )
+
     def test_learner_structure(self) -> None:
-        """Assert structural learner conformance, explicit mode, and config_schema."""
+        """Assert structural learner conformance and config_schema."""
         learner = self.make_learner()
         assert isinstance(learner, Learner)
-        assert isinstance(getattr(type(learner), "mode", None), ProbeMode)
         _assert_schema(learner)
+
+    def test_learner_evaluate(self) -> None:
+        """Assert ordered finite losses, repeatability, and unchanged state/RNG."""
+        learner = self.make_learner()
+        examples = self.make_probe_examples()
+        original_examples = deepcopy(examples)
+        weights = deepcopy(self.capture_learner_weights(learner))
+        control = deepcopy(learner.state_dict())
+        _assert_persistable(control)
+        backend_state = deepcopy(self.capture_backend_rng_state())
+        _assert_plain(backend_state)
+        with _unchanged_rng():
+            result = learner.evaluate(examples)
+            _assert_equal(learner.evaluate(examples), result)
+        _assert_equal(self.capture_backend_rng_state(), backend_state)
+        _assert_equal(self.capture_learner_weights(learner), weights)
+        _assert_equal(learner.state_dict(), control)
+        _assert_equal(examples, original_examples)
+        assert isinstance(result, EvalResult)
+        assert type(result.loss) is float and math.isfinite(result.loss)
+        assert isinstance(result.per_example_losses, tuple)
+        assert len(result.per_example_losses) == len(examples)
+        assert all(
+            type(value) is float and math.isfinite(value)
+            for value in result.per_example_losses
+        )
+        _assert_flops(result.flops)
+        _assert_plain(result)
 
     def test_learner_probe(self) -> None:
         """Assert requested measurements, exact step count, finite losses, and plain
         results.
         """
-        result = self._probe(self.make_learner())
+        self._assert_artifacts(self._probe(self.make_learner()))
+
+    def _assert_artifacts(self, result: ProbeArtifacts) -> None:
         assert isinstance(result, ProbeArtifacts)
         names = self.make_eval_batches().keys()
         assert result.pre_eval_losses.keys() == names
@@ -491,43 +536,82 @@ class LearnerContractTests:
         )
         assert type(result.learner_steps) is int and result.learner_steps == 2
         _assert_flops(result.flops)
+        _assert_flops(result.train_flops)
+        _assert_flops(result.eval_flops)
         _assert_plain(result)
         _assert_persistable(result.hook_results)
 
-    def test_learner_stateless_reset(self) -> None:
-        """Assert STATELESS probes repeat outputs and preserve initial weights."""
+    def test_learner_train_step(self) -> None:
+        """Assert persistent weight/control updates and valid detached measurements."""
         learner = self.make_learner()
-        if learner.mode != ProbeMode.STATELESS:
-            return
+        weights = dumps_plain(self.capture_learner_weights(learner), canonical=True)
+        control = dumps_plain(learner.state_dict(), canonical=True)
+        backend_state = deepcopy(self.capture_backend_rng_state())
+        _assert_plain(backend_state)
+        with _unchanged_rng():
+            self._assert_artifacts(self._train_step(learner))
+        _assert_equal(self.capture_backend_rng_state(), backend_state)
+        assert (
+            dumps_plain(self.capture_learner_weights(learner), canonical=True)
+            != weights
+        ), "train_step must persist weight updates"
+        assert dumps_plain(learner.state_dict(), canonical=True) != control, (
+            "train_step must advance control state"
+        )
+        _assert_persistable(learner.state_dict())
+        assert self.active_hook_count(learner) == 0, "train_step leaked hook handles"
+
+    def test_learner_stateless_reset(self) -> None:
+        """Assert probes always repeat outputs and preserve weights and control."""
+        learner = self.make_learner()
         weights = deepcopy(self.capture_learner_weights(learner))
+        control = deepcopy(learner.state_dict())
+        _assert_persistable(control)
         expected = deepcopy(self._probe(learner))
         _assert_equal(self.capture_learner_weights(learner), weights)
+        _assert_equal(learner.state_dict(), control)
         _assert_equal(self._probe(learner), expected)
         _assert_equal(self.capture_learner_weights(learner), weights)
+        _assert_equal(learner.state_dict(), control)
 
     def test_learner_checkpoint(self, tmp_path: Path) -> None:
         """Assert snapshots reproduce subsequent artifacts and weight bits."""
         learner = self.make_learner()
-        self._probe(learner)
+        self._train_step(learner)
         weights = deepcopy(self.capture_learner_weights(learner))
+        control = deepcopy(learner.state_dict())
         checkpoint = learner.snapshot(tmp_path)
         assert isinstance(checkpoint, CheckpointRef)
-        expected = deepcopy(self._probe(learner))
+        expected = deepcopy(self._train_step(learner))
         post_weights = deepcopy(self.capture_learner_weights(learner))
-        self._probe(learner)
+        post_control = deepcopy(learner.state_dict())
+        self._train_step(learner)
         learner.restore(checkpoint)
         _assert_equal(self.capture_learner_weights(learner), weights)
-        _assert_equal(self._probe(learner), expected)
+        _assert_equal(learner.state_dict(), control)
+        _assert_equal(self._train_step(learner), expected)
         _assert_equal(self.capture_learner_weights(learner), post_weights)
+        _assert_equal(learner.state_dict(), post_control)
 
     def test_learner_hook_isolation(self, tmp_path: Path) -> None:
         """Assert hooks preserve gradients, weights, losses, RNGs, and handles."""
+        self._check_hook_isolation(tmp_path, self._probe)
+
+    def test_learner_train_step_hook_isolation(self, tmp_path: Path) -> None:
+        """Assert hook isolation also holds for persistent updates."""
+        self._check_hook_isolation(tmp_path, self._train_step)
+
+    def _check_hook_isolation(
+        self,
+        tmp_path: Path,
+        run: Callable[[Learner, tuple[HookSpec, ...]], ProbeArtifacts],
+    ) -> None:
         learner = self.make_learner()
         checkpoint = learner.snapshot(tmp_path)
         backend_state = deepcopy(self.capture_backend_rng_state())
         _assert_plain(backend_state)
         with _unchanged_rng():
-            baseline = deepcopy(self._probe(learner))
+            baseline = deepcopy(run(learner, ()))
         if backend_state is not None:
             _assert_equal(self.capture_backend_rng_state(), backend_state)
         gradients = deepcopy(self.capture_last_gradients(learner))
@@ -538,7 +622,7 @@ class LearnerContractTests:
         backend_state = deepcopy(self.capture_backend_rng_state())
         _assert_plain(backend_state)
         with _unchanged_rng():
-            hooked = self._probe(learner, (hook,))
+            hooked = run(learner, (hook,))
         if backend_state is not None:
             _assert_equal(self.capture_backend_rng_state(), backend_state)
         assert self.active_hook_count(learner) == 0, "Probe leaked hook handles"
@@ -552,18 +636,28 @@ class LearnerContractTests:
         _assert_persistable(hooked.hook_results)
 
     def test_learner_exceptional_cleanup(self) -> None:
-        """Assert failing hooks propagate exceptions and leave no handles."""
+        """Assert failing probes propagate errors and restore weights, control, RNG."""
         learner = self.make_learner()
         hook = self.make_failing_hook()
+        weights = deepcopy(self.capture_learner_weights(learner))
+        control = deepcopy(learner.state_dict())
+        backend_state = deepcopy(self.capture_backend_rng_state())
+        _assert_plain(backend_state)
         caught: Exception | None = None
-        try:
-            self._probe(learner, (hook,))
-        except Exception as error:
-            # The plugin author chooses the hook's exception type. Record it to
-            # verify propagation, while checking cleanup even on other failures.
-            caught = error
-        finally:
-            assert self.active_hook_count(learner) == 0, "Failing hook leaked handles"
+        with _unchanged_rng():
+            try:
+                self._probe(learner, (hook,))
+            except Exception as error:
+                # The plugin author chooses the hook's exception type. Record it to
+                # verify propagation, while checking cleanup even on other failures.
+                caught = error
+            finally:
+                assert self.active_hook_count(learner) == 0, (
+                    "Failing hook leaked handles"
+                )
+                _assert_equal(self.capture_learner_weights(learner), weights)
+                _assert_equal(learner.state_dict(), control)
+                _assert_equal(self.capture_backend_rng_state(), backend_state)
         assert caught is not None, (
             "The failing hook exception was swallowed or never ran"
         )

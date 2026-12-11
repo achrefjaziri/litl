@@ -82,7 +82,6 @@ class SourcePlugin(SchemaOnlyPlugin):
 
 class LearnerPlugin(SchemaOnlyPlugin):
     config_schema = LearnerParams
-    mode = ProbeMode.STATELESS
 
 
 class SignalPlugin(SchemaOnlyPlugin):
@@ -218,6 +217,7 @@ def test_model_defaults_and_independent_mutable_defaults(
     assert loop.model_dump() == {
         "batch_size": 4,
         "probe_steps": 1,
+        "probe_mode": ProbeMode.STATEFUL,
         "checkpoint_every": 50,
         "sample_log_every": None,
         "seed": 42,
@@ -558,10 +558,8 @@ def test_stateful_probe_requirement_defaults_to_false_when_absent(
 ) -> None:
     config = _config()
 
-    class Learner(LearnerPlugin):
-        pass
-
-    Learner.mode = mode
+    assert not hasattr(LearnerPlugin, "mode")
+    recipe_data["loop"]["probe_mode"] = mode.value
     signal: type[SignalPlugin] = SignalPlugin
     if requires_stateful is None:
         assert not hasattr(signal, "requires_stateful_probe")
@@ -572,11 +570,10 @@ def test_stateful_probe_requirement_defaults_to_false_when_absent(
 
         ExplicitSignal.requires_stateful_probe = requires_stateful
         signal = ExplicitSignal
-    registry.register(SlotKind.LEARNER, "learner", Learner, override=True)
     registry.register(SlotKind.SIGNAL, "signal", signal, override=True)
     recipe = config.RecipeConfig.model_validate(recipe_data)
     if requires_stateful and mode != ProbeMode.STATEFUL:
-        with pytest.raises(RecipeValidationError):
+        with pytest.raises(RecipeValidationError, match="stateful|probe_mode"):
             config.validate_recipe(recipe, registry=registry)
     else:
         assert isinstance(
@@ -811,6 +808,7 @@ def test_load_recipe_enforces_slot_compatibility(
             requires_stateful_probe = True
 
         registry.register(SlotKind.SIGNAL, "signal", StatefulSignal, override=True)
+        recipe_data["loop"]["probe_mode"] = "stateless"
         expected_error = RecipeValidationError
     with pytest.raises(expected_error):
         config.load_recipe(_write_yaml(tmp_path, recipe_data), registry=registry)
@@ -993,6 +991,7 @@ def test_resume_fingerprint_is_canonical_and_excludes_only_budget(
     assert extension.canonical_hash() != recipe.canonical_hash()
     for path, value in (
         (("loop", "seed"), 73),
+        (("loop", "probe_mode"), "stateless"),
         (("source", "type"), "different"),
         (("learner", "params", "width"), 32),
         (("trainer",), None),
@@ -1005,3 +1004,72 @@ def test_resume_fingerprint_is_canonical_and_excludes_only_budget(
             config.RecipeConfig.model_validate(changed).resume_fingerprint()
             != recipe.resume_fingerprint()
         )
+
+
+@pytest.mark.parametrize("mode", list(ProbeMode))
+def test_loop_probe_mode_is_typed_serialized_and_overridable(
+    tmp_path: Path,
+    registry: PluginRegistry,
+    recipe_data: dict[str, Any],
+    mode: ProbeMode,
+) -> None:
+    config = _config()
+    assert get_type_hints(config.LoopConfig).get("probe_mode") is ProbeMode
+    default = config.LoopConfig(batch_size=2)
+    assert default.probe_mode is ProbeMode.STATEFUL
+    parsed = config.LoopConfig.model_validate(
+        {"batch_size": 2, "probe_mode": mode.value}
+    )
+    assert parsed.probe_mode is mode
+    assert parsed.model_dump(mode="json")["probe_mode"] == mode.value
+    loaded = config.load_recipe(
+        _write_yaml(tmp_path, recipe_data),
+        overrides=[f"loop.probe_mode={mode.value}"],
+        registry=registry,
+    )
+    assert loaded.recipe.loop.probe_mode is mode
+    assert loaded.resolved_recipe().loop.probe_mode is mode
+
+
+@pytest.mark.parametrize("value", [None, "other", "STATEFUL", True, 1, []])
+def test_loop_rejects_invalid_probe_mode(value: Any) -> None:
+    with pytest.raises(ValidationError) as caught:
+        _config().LoopConfig.model_validate({"batch_size": 2, "probe_mode": value})
+    # Reject the value as an enum, not because the new field is still missing.
+    assert caught.value.errors()[0]["loc"] == ("probe_mode",)
+    assert caught.value.errors()[0]["type"] != "extra_forbidden"
+
+
+@pytest.mark.parametrize("mode", ["stateful", "stateless"])
+def test_hf_recipe_rejects_removed_learner_mode(
+    registry: PluginRegistry,
+    recipe_data: dict[str, Any],
+    mode: str,
+) -> None:
+    hf = importlib.import_module("litl.learners.hf")
+    registry.register(SlotKind.LEARNER, "hf", hf.HFLearner)
+    recipe_data["learner"] = {
+        "type": "hf",
+        "params": {"model": "offline/local", "mode": mode},
+    }
+    recipe = _config().RecipeConfig.model_validate(recipe_data)
+    with pytest.raises(RecipeValidationError, match=r"learner.params.*hf") as caught:
+        _config().validate_recipe(recipe, registry)
+    assert "mode" in str(caught.value) and "extra_forbidden" in str(caught.value)
+    assert isinstance(caught.value.__cause__, ValidationError)
+
+
+def test_default_stateful_loop_accepts_stateful_signal_without_learner_metadata(
+    registry: PluginRegistry,
+    recipe_data: dict[str, Any],
+) -> None:
+    class StatefulSignal(SignalPlugin):
+        requires_stateful_probe = True
+
+    registry.register(SlotKind.SIGNAL, "signal", StatefulSignal, override=True)
+    assert not hasattr(LearnerPlugin, "mode")
+    validated = _config().validate_recipe(
+        _config().RecipeConfig.model_validate(recipe_data),
+        registry,
+    )
+    assert validated.recipe.loop.probe_mode is ProbeMode.STATEFUL

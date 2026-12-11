@@ -12,7 +12,7 @@ A declarative YAML **Recipe** composes six primary slots (`Source`, `Learner`, `
 1. `spec = optimizer.ask(ctx)`
 2. Driver resolves `spec.eval_example_ids` via `ExampleStore`
 3. `batch = source.generate(...)` → persisted via `generated_ids: tuple[str, ...] = store.put_batch(batch)`
-4. `artifacts = learner.probe(batch, eval_batches=..., request=signal.artifact_request())`
+4. `artifacts = learner.train_step(...)` for `loop.probe_mode=stateful` (default), or `learner.probe(...)` for `stateless`, with the generated batch, evaluation batches, and signal artifact request.
 5. `sig = signal.compute(artifacts, ctx)`
 6. `directive = optimizer.tell(spec, generated_ids, sig)`
 7. If `directive` is not `None`, driver resolves `directive.example_ids` via `ExampleStore` into `WeightUpdate(examples, advantages, metadata)` and calls `source.update_weights(update)`.
@@ -23,6 +23,7 @@ A declarative YAML **Recipe** composes six primary slots (`Source`, `Learner`, `
 * **Validated recipe parameters:** `validate_recipe()` returns a frozen `ValidatedRecipe` whose `recipe` preserves the original parsed recipe. Call `resolved_recipe()` to include schema-resolved plugin defaults, as used by CLI manifests, cache keys, and resume fingerprints. `observer_params: tuple[BaseModel, ...]` preserves one validated model per observer in recipe order (empty when absent). `load_recipe()` and `validate_recipe()` reject non-finite floats (`.inf`, `-.inf`, `.nan`), including nested plugin parameters, with `RecipeValidationError` before run output is written.
 * **Protocol purity:** No class-level default attributes on `typing.Protocol` definitions so structurally matched third-party plugins never break. Optional flags (`is_deterministic`, `cache_version`, `requires_stateful_probe`) are read via `getattr(cls, ..., default)`.
 * **Explicit probe timing:** `ProbeArtifacts` carries `pre_eval_losses: dict[str, float]`, `post_eval_losses: dict[str, float]`, and `train_loss_curve: tuple[float, ...]` so stateful loss-drop rewards (EpiGen) and scaling-law curves (EpiSelect) are first-class.
+* **Explicit learner verbs:** A single `Learner` exposes `evaluate`, `probe`, and `train_step`, plus plain control state and snapshots. There is no `Learner.mode` or HF mode subclass/configuration. `evaluate()` preserves weights, optimizer state, gradients, module modes, and RNGs; core `EvalResult` reports token-weighted batch loss, ordered per-example losses, and nullable forward FLOPs. `probe()` always restores weights, optimizer, and control state in `finally`. `train_step()` persists updates without a full model/AdamW backup; both verbs share the HF update loop, restore gradients/module modes in `finally`, and run each hook only before the final inner update. `ProbeArtifacts.train_flops` and `eval_flops` report known model work separately; total `flops` remains unknown with arbitrary derivative hooks.
 * **Unbiased policy gradients:** `Example.provenance` records `SamplingParams(temperature, top_p, top_k)`. `HFSource.update_weights()` recomputes sequence log-probs under the exact recorded `temperature` and rejects truncated sampling (`top_p` below `1.0` or `top_k` above `0`) loudly.
 * **Gradient-safe `HookSpec` isolation:** Custom research hooks (e.g., spectral geometry, Hutchinson traces) are declared as `HookSpec(name, version, config_hash, factory)` so cache keys hash `(name, version, config_hash)`. Hooks are strictly read-only, receive an isolated `torch.Generator` RNG stream, must use `torch.autograd.grad(..., create_graph=True)` (never `.backward()`), use `retain_graph=True` only when needed for subsequent derivative computation, explicitly detach results and free all hook-owned graph references and probe tensors before `probe()` exits (including exceptional exits), remove all handles in `finally`, and preserve parameter `.grad` tensors and post-step weights bit-identically on CPU (and within numerical tolerance on GPU).
 * **Unified trainer input:** `Trainer.train(target: DatasetRef | RLEnvironment, output_dir: Path)` supports both dataset-based pretraining/SFT and environment-based RL fine-tuning.
@@ -64,8 +65,8 @@ steps. Before each step the driver checks the cumulative budget:
  4. generation cache lookup -> source.generate(spec, seed) on miss
     |                         -> store.put_batch(examples) -> generated_ids
     |
- 5. signal.artifact_request() -> learner.probe(examples, eval_batches, steps, seed)
-    |                          (deterministic stateless cache, or stateful probe)
+ 5. signal.artifact_request() -> learner.train_step(...) for loop.probe_mode=stateful
+    |                        or learner.probe(...) for stateless (cacheable)
     |
  6. signal.compute(artifacts, ctx) -> SignalResult
     |
@@ -85,11 +86,12 @@ A generation cache hit is usable only if every cached ID is in the current store
 view; payloads are read from the store, never duplicated in the cache.
 `CachedGeneration.post_source_state` records plain post-generation control state;
 cache hits replay it through `source.load_state_dict()` when present, preserving
-deterministic stateful source transitions. Stateful learners always execute
-probes: `trajectory_key` chains their batch/config/hook
+deterministic stateful source transitions. Stateful loops always execute
+`train_step()` without reading or writing probe artifacts in the cache:
+`trajectory_key` chains their batch/config/hook
 history because cached artifacts cannot replay weight transitions. Independent
 `source_trajectory_key` chains successful source updates, invalidating generation
-keys even with stateless learners and a shared cache. Both keys enter generation
+keys even with stateless probing and a shared cache. Both keys enter generation
 configuration and survive checkpoints. Optional flags use explicit defaults:
 `is_deterministic=True`, `cache_version="1"`, `requires_stateful_probe=False`.
 
@@ -137,8 +139,10 @@ order, independent of wall-clock time.
 
 Resume preflight rejects missing recipe fingerprints and compares the resolved
 recipe's `resume_fingerprint()`, which excludes only `budget`. Budget-only
-extensions may continue a run; seed, slot, or plugin-parameter changes require
-a new run. Checkpoints require their owning run directory's `store/` shards:
+extensions may continue a run; seed, slot, plugin-parameter, or
+`LoopConfig.probe_mode` changes require a new run. `probe_mode` defaults to
+`ProbeMode.STATEFUL` and is included in the resume fingerprint. Checkpoints
+require their owning run directory's `store/` shards:
 resuming into a different `--out` without those shards fails before creating the
 destination. An older checkpoint also fails preflight if future `step_*`
 checkpoint directories exist, before any telemetry rewind. The CLI preserves

@@ -1,15 +1,16 @@
 """Small external-style plugin examples and adversarial contract checks."""
 
 import ast
+import importlib
 import inspect
 import random
 import subprocess
 import sys
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, fields, replace
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, cast, get_type_hints
 
 import numpy as np
 import numpy.typing as npt
@@ -28,7 +29,6 @@ from litl.core.interfaces import (
     Learner,
     LoopContext,
     ProbeArtifacts,
-    ProbeMode,
     Provenance,
     SamplingParams,
     SignalResult,
@@ -155,14 +155,14 @@ class HookFailure(RuntimeError):
 
 
 class MockLearner:
-    mode: ClassVar[ProbeMode] = ProbeMode.STATELESS
     config_schema: ClassVar[type[BaseModel]] = Config
 
     def __init__(self) -> None:
         self.weights = np.array([0.5, 0.25])
         self.gradients = np.zeros(2)
         self.active_hooks = 0
-        self.checkpoints: dict[Path, tuple[npt.NDArray[np.float64], ...]] = {}
+        self.checkpoints: dict[Path, dict[str, Any]] = {}
+        self.completed_steps = 0
 
     def _invoke_hook(self, hook: HookSpec, rng: np.random.Generator) -> float:
         callback = cast(
@@ -175,8 +175,27 @@ class MockLearner:
             self.active_hooks -= 1
 
     def _reset(self, weights: npt.NDArray[np.float64]) -> None:
-        if self.mode == ProbeMode.STATELESS:
-            self.weights = weights.copy()
+        self.weights = weights.copy()
+
+    def evaluate(self, examples: tuple[Example, ...]) -> Any:
+        interfaces = importlib.import_module("litl.core.interfaces")
+        result_type = getattr(interfaces, "EvalResult", None)
+        assert result_type is not None, "EvalResult must be defined in core.interfaces"
+        losses = tuple(
+            float(np.sum((self.weights - example.payload["features"]) ** 2))
+            for example in examples
+        )
+        return result_type(
+            loss=sum(losses) / len(losses),
+            per_example_losses=losses,
+            flops=8.0,
+        )
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"completed_steps": self.completed_steps}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.completed_steps = state["completed_steps"]
 
     def probe(
         self,
@@ -187,7 +206,28 @@ class MockLearner:
         steps: int,
         seed: int,
     ) -> ProbeArtifacts:
-        saved = self.weights.copy()
+        saved, control = self.weights.copy(), self.state_dict()
+        try:
+            return self.train_step(
+                examples,
+                eval_batches=eval_batches,
+                request=request,
+                steps=steps,
+                seed=seed,
+            )
+        finally:
+            self._reset(saved)
+            self.load_state_dict(control)
+
+    def train_step(
+        self,
+        examples: tuple[Example, ...],
+        *,
+        eval_batches: dict[str, tuple[Example, ...]],
+        request: ArtifactRequest,
+        steps: int,
+        seed: int,
+    ) -> ProbeArtifacts:
         target = np.mean([e.payload["features"] for e in examples], axis=0)
         curve: list[float] = []
         hook_results: dict[str, Any] = {}
@@ -206,37 +246,40 @@ class MockLearner:
             }
 
         rng = np.random.default_rng(seed)
-        try:
-            pre = evaluate()
-            for _ in range(steps):
-                curve.append(float(np.sum((self.weights - target) ** 2)))
-                self.gradients = 2.0 * (self.weights - target)
+        pre = evaluate()
+        for step in range(steps):
+            curve.append(float(np.sum((self.weights - target) ** 2)))
+            self.gradients = 2.0 * (self.weights - target)
+            if step == steps - 1:
                 for hook in request.hooks:
                     hook_results[hook.name] = self._invoke_hook(hook, rng)
-                self.weights -= 0.1 * self.gradients
-            return ProbeArtifacts(
-                pre_eval_losses=pre if request.pre_eval_losses else {},
-                post_eval_losses=evaluate() if request.post_eval_losses else {},
-                train_loss_curve=tuple(curve) if request.train_loss_curve else (),
-                hook_results=hook_results,
-                flops=24.0 if self.mode == ProbeMode.STATELESS else None,
-                learner_steps=steps,
-            )
-        finally:
-            self._reset(saved)
+            self.weights -= 0.1 * self.gradients
+            self.completed_steps += 1
+        return ProbeArtifacts(
+            pre_eval_losses=pre if request.pre_eval_losses else {},
+            post_eval_losses=evaluate() if request.post_eval_losses else {},
+            train_loss_curve=tuple(curve) if request.train_loss_curve else (),
+            hook_results=hook_results,
+            flops=None if request.hooks else 24.0,
+            learner_steps=steps,
+        )
 
     def snapshot(self, output_dir: Path) -> CheckpointRef:
         ref = CheckpointRef(output_dir / "learner")
-        self.checkpoints[ref.path] = (self.weights.copy(), self.gradients.copy())
+        self.checkpoints[ref.path] = {
+            "weights": self.weights.copy(),
+            "gradients": self.gradients.copy(),
+            "control": self.state_dict(),
+        }
         return ref
 
     def restore(self, checkpoint: CheckpointRef) -> None:
-        weights, gradients = self.checkpoints[checkpoint.path]
-        self.weights, self.gradients = weights.copy(), gradients.copy()
-
-
-class MockStatefulLearner(MockLearner):
-    mode: ClassVar[ProbeMode] = ProbeMode.STATEFUL
+        state = self.checkpoints[checkpoint.path]
+        self.weights, self.gradients = (
+            state["weights"].copy(),
+            state["gradients"].copy(),
+        )
+        self.load_state_dict(state["control"])
 
 
 def isolated_hook(learner: MockLearner, rng: np.random.Generator) -> float:
@@ -358,9 +401,9 @@ class TestTrainableSource(TrainableSourceContractTests):
     make_weight_update = staticmethod(weight_update)
 
 
-class TestStatelessLearner(LearnerContractTests):
-    def make_learner(self) -> MockLearner:
-        return MockLearner()
+class TestLearner(LearnerContractTests):
+    def make_learner(self) -> Learner:
+        return cast(Learner, MockLearner())
 
     make_probe_examples = staticmethod(examples)
     make_eval_batches = staticmethod(eval_batches)
@@ -369,11 +412,6 @@ class TestStatelessLearner(LearnerContractTests):
     capture_learner_weights = staticmethod(capture_weights)
     capture_last_gradients = staticmethod(capture_gradients)
     active_hook_count = staticmethod(hook_count)
-
-
-class TestStatefulLearner(TestStatelessLearner):
-    def make_learner(self) -> MockStatefulLearner:
-        return MockStatefulLearner()
 
 
 class TestSignal(SignalContractTests):
@@ -409,7 +447,7 @@ class NondeterministicSource(MockSource):
         return super().generate(spec, seed=seed + self.untracked)
 
 
-class LeakyStatelessLearner(MockLearner):
+class LeakyProbeLearner(MockLearner):
     def _reset(self, weights: npt.NDArray[np.float64]) -> None:
         pass
 
@@ -456,15 +494,14 @@ def test_source_rejects_false_determinism(monkeypatch: pytest.MonkeyPatch) -> No
         contract.test_source_determinism()
 
 
-def test_stateless_rejects_weight_leak(monkeypatch: pytest.MonkeyPatch) -> None:
-    contract = TestStatelessLearner()
-    monkeypatch.setattr(contract, "make_learner", LeakyStatelessLearner)
+def test_probe_rejects_weight_leak(monkeypatch: pytest.MonkeyPatch) -> None:
+    contract = TestLearner()
+    monkeypatch.setattr(contract, "make_learner", LeakyProbeLearner)
     with pytest.raises(AssertionError, match="Array bits changed"):
         contract.test_learner_stateless_reset()
 
 
 @pytest.mark.usefixtures("deterministic_cpu")
-@pytest.mark.parametrize("contract_type", [TestStatelessLearner, TestStatefulLearner])
 @pytest.mark.parametrize(
     "callback",
     [corrupt_gradients, corrupt_weights, corrupt_python_rng, corrupt_numpy_rng],
@@ -472,17 +509,16 @@ def test_stateless_rejects_weight_leak(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_hook_rejects_corruption(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    contract_type: type[TestStatelessLearner],
     callback: Callable[[MockLearner, np.random.Generator], float],
 ) -> None:
-    contract = contract_type()
+    contract = TestLearner()
     monkeypatch.setattr(contract, "make_isolation_hook", lambda: hook_spec(callback))
     with pytest.raises(AssertionError):
         contract.test_learner_hook_isolation(tmp_path)
 
 
 def test_failing_hook_rejects_leaked_handles(monkeypatch: pytest.MonkeyPatch) -> None:
-    contract = TestStatelessLearner()
+    contract = TestLearner()
     monkeypatch.setattr(contract, "make_learner", UncleanLearner)
     with pytest.raises(AssertionError, match="Failing hook leaked handles"):
         contract.test_learner_exceptional_cleanup()
@@ -551,8 +587,7 @@ def test_public_mixins_are_small_to_subclass() -> None:
     for cls in (
         TestSource,
         TestTrainableSource,
-        TestStatelessLearner,
-        TestStatefulLearner,
+        TestLearner,
         TestSignal,
         TestOptimizer,
         TestObserver,
@@ -592,17 +627,14 @@ for name in litl.testing.__all__:
 
 
 def test_failing_hook_must_raise(monkeypatch: pytest.MonkeyPatch) -> None:
-    contract = TestStatelessLearner()
+    contract = TestLearner()
     monkeypatch.setattr(contract, "make_failing_hook", isolation_spec)
     with pytest.raises(AssertionError, match="swallowed or never ran"):
         contract.test_learner_exceptional_cleanup()
 
 
-@pytest.mark.parametrize("contract_type", [TestStatelessLearner, TestStatefulLearner])
-def test_hooks_actually_execute(
-    contract_type: type[TestStatelessLearner],
-) -> None:
-    learner = contract_type().make_learner()
+def test_hooks_actually_execute() -> None:
+    learner = MockLearner()
     result = learner.probe(
         examples(),
         eval_batches=eval_batches(),
@@ -673,13 +705,13 @@ def test_trainable_source_rejects_broken_restore(
         contract.test_trainable_source_checkpoint(tmp_path)
 
 
-def test_stateful_learner_rejects_broken_restore(
+def test_learner_rejects_broken_restore(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    learner = MockStatefulLearner()
+    learner = MockLearner()
     monkeypatch.setattr(learner, "restore", lambda checkpoint: None)
-    contract = TestStatefulLearner()
+    contract = TestLearner()
     monkeypatch.setattr(contract, "make_learner", lambda: learner)
     with pytest.raises(AssertionError, match="Array bits changed"):
         contract.test_learner_checkpoint(tmp_path)
@@ -734,13 +766,11 @@ def test_signal_rejects_nonfinite_diagnostics(
         contract.test_signal_purity()
 
 
-@pytest.mark.parametrize("contract_type", [TestStatelessLearner, TestStatefulLearner])
 def test_hook_isolation_requires_hook_result(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    contract_type: type[TestStatelessLearner],
 ) -> None:
-    contract = contract_type()
+    contract = TestLearner()
     original_probe = contract._probe
 
     def probe(learner: Learner, hooks: tuple[HookSpec, ...] = ()) -> ProbeArtifacts:
@@ -822,7 +852,7 @@ def test_persisted_contract_surfaces_reject_unserializable_values(
         check = optimizer_contract.test_optimizer_state_round_trip
     else:
         result_artifacts = replace(artifacts(), hook_results={"bad": value})
-        learner_contract = TestStatelessLearner()
+        learner_contract = TestLearner()
         monkeypatch.setattr(
             learner_contract, "_probe", lambda learner: result_artifacts
         )
@@ -834,7 +864,7 @@ def test_persisted_contract_surfaces_reject_unserializable_values(
 def test_hook_results_must_be_persistable(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    contract = TestStatelessLearner()
+    contract = TestLearner()
     original_probe = contract._probe
 
     def probe(learner: Learner, hooks: tuple[HookSpec, ...] = ()) -> ProbeArtifacts:
@@ -860,14 +890,12 @@ def test_trainable_checkpoint_requires_control_state_restore(
 
 
 @pytest.mark.parametrize("mutate_during", [None, "baseline", "hook"])
-@pytest.mark.parametrize("contract_type", [TestStatelessLearner, TestStatefulLearner])
 def test_optional_backend_rng_capture(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    contract_type: type[TestStatelessLearner],
     mutate_during: str | None,
 ) -> None:
-    contract = contract_type()
+    contract = TestLearner()
     assert contract.capture_backend_rng_state() is None
     backend_rng = np.random.default_rng(71)
     monkeypatch.setattr(
@@ -886,3 +914,195 @@ def test_optional_backend_rng_capture(
     else:
         with pytest.raises(AssertionError, match="Values changed"):
             contract.test_learner_hook_isolation(tmp_path)
+
+
+def test_learner_protocol_exposes_explicit_verbs_and_plain_control_state() -> None:
+    assert "mode" not in get_type_hints(Learner), "Mode belongs to LoopConfig"
+    for name in (
+        "evaluate",
+        "probe",
+        "train_step",
+        "state_dict",
+        "load_state_dict",
+        "snapshot",
+        "restore",
+    ):
+        method = getattr(Learner, name, None)
+        assert callable(method), f"Learner protocol is missing {name}()"
+    interfaces = importlib.import_module("litl.core.interfaces")
+    result_type = getattr(interfaces, "EvalResult", None)
+    assert result_type is not None, "EvalResult must be defined in core.interfaces"
+    assert get_type_hints(getattr(Learner, "evaluate", None))["return"] is result_type
+    for name in ("probe", "train_step"):
+        method = getattr(Learner, name)
+        hints = get_type_hints(method)
+        assert hints["return"] is ProbeArtifacts
+        assert hints["examples"] == tuple[Example, ...]
+        assert hints["eval_batches"] == dict[str, tuple[Example, ...]]
+        assert hints["request"] is ArtifactRequest
+        assert hints["seed"] is int
+        assert {"steps", "seed", "request", "eval_batches"} <= set(
+            inspect.signature(method).parameters
+        )
+    learner = MockLearner()
+    assert not hasattr(learner, "mode")
+    assert isinstance(learner, Learner)
+
+
+def test_eval_result_core_definition_reexports_and_lazy_imports() -> None:
+    interfaces = importlib.import_module("litl.core.interfaces")
+    core = importlib.import_module("litl.core")
+    hf = importlib.import_module("litl.learners.hf")
+    result_type = getattr(interfaces, "EvalResult", None)
+    assert result_type is not None, "EvalResult must move to core.interfaces"
+    assert result_type.__module__ == interfaces.__name__
+    result = result_type(loss=2.0, per_example_losses=(1.0, 3.0), flops=None)
+    for module in (interfaces, core, hf):
+        assert getattr(module, "EvalResult", None) is result_type
+        assert "EvalResult" in module.__all__
+    assert get_type_hints(result_type) == {
+        "loss": float,
+        "per_example_losses": tuple[float, ...],
+        "flops": float | None,
+    }
+    _assert_plain(result)
+    _assert_persistable(asdict(result))
+    script = """
+import sys
+import litl.core
+from litl.core.interfaces import EvalResult
+assert litl.core.EvalResult is EvalResult
+assert not {'torch', 'transformers', 'numpy', 'pyarrow'}.intersection(sys.modules)
+"""
+    process = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+
+
+def test_probe_artifacts_split_flops_defaults_types_and_plain_roundtrip() -> None:
+    interfaces = importlib.import_module("litl.core.interfaces")
+    hints = get_type_hints(ProbeArtifacts)
+    defaults = {item.name: item.default for item in fields(ProbeArtifacts)}
+    for name in ("train_flops", "eval_flops", "flops"):
+        assert hints.get(name) == float | None, f"Missing nullable {name}"
+        assert defaults[name] is None
+    for total in (None, 42.0):
+        result = interfaces.ProbeArtifacts(
+            train_flops=30.0,
+            eval_flops=12.0,
+            flops=total,
+        )
+        assert asdict(result)["flops"] == total
+        _assert_persistable(asdict(result))
+
+
+def _verb_contract(contract: TestLearner, verb: str) -> Callable[[], None]:
+    check = getattr(contract, f"test_learner_{verb}", None)
+    assert callable(check), (
+        f"LearnerContractTests must test {verb}() on the same fixture"
+    )
+    return cast(Callable[[], None], check)
+
+
+@pytest.mark.parametrize("verb", ["evaluate", "probe", "train_step"])
+def test_one_learner_fixture_supports_each_verb_contract(verb: str) -> None:
+    contract = TestLearner()
+    _verb_contract(contract, verb)()
+
+
+@pytest.mark.parametrize("damage", ["weights", "control", "python_rng", "numpy_rng"])
+def test_evaluate_contract_rejects_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+    damage: str,
+) -> None:
+    learner = MockLearner()
+    contract = TestLearner()
+    check = _verb_contract(contract, "evaluate")
+    original = learner.evaluate
+
+    def corrupt(batch: tuple[Example, ...]) -> Any:
+        result = original(batch)
+        if damage == "weights":
+            learner.weights += 1.0
+        elif damage == "control":
+            learner.completed_steps += 1
+        elif damage == "python_rng":
+            random.random()
+        else:
+            np.random.random()
+        return result
+
+    monkeypatch.setattr(learner, "evaluate", corrupt)
+    monkeypatch.setattr(contract, "make_learner", lambda: learner)
+    with pytest.raises(AssertionError):
+        check()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"loss": float("nan")},
+        {"per_example_losses": (1.0,)},
+        {"per_example_losses": [1.0, 2.0]},
+        {"per_example_losses": (1.0, float("inf"))},
+        {"flops": -1.0},
+    ],
+)
+def test_evaluate_contract_rejects_invalid_results(
+    monkeypatch: pytest.MonkeyPatch,
+    changes: dict[str, Any],
+) -> None:
+    contract = TestLearner()
+    check = _verb_contract(contract, "evaluate")
+    learner = MockLearner()
+    valid = learner.evaluate(examples())
+    monkeypatch.setattr(learner, "evaluate", lambda batch: replace(valid, **changes))
+    monkeypatch.setattr(contract, "make_learner", lambda: learner)
+    with pytest.raises(AssertionError):
+        check()
+
+
+def test_train_step_contract_rejects_a_learner_that_only_returns_artifacts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract = TestLearner()
+    check = _verb_contract(contract, "train_step")
+    learner = MockLearner()
+    monkeypatch.setattr(learner, "train_step", lambda *args, **kwargs: artifacts())
+    monkeypatch.setattr(contract, "make_learner", lambda: learner)
+    with pytest.raises(AssertionError):
+        check()
+
+
+def test_probe_contract_rejects_control_state_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract = TestLearner()
+    learner = MockLearner()
+    original = learner.probe
+
+    def leaky(*args: Any, **kwargs: Any) -> ProbeArtifacts:
+        result = original(*args, **kwargs)
+        learner.completed_steps += 1
+        return result
+
+    monkeypatch.setattr(learner, "probe", leaky)
+    monkeypatch.setattr(contract, "make_learner", lambda: learner)
+    with pytest.raises(AssertionError):
+        contract.test_learner_stateless_reset()
+
+
+def test_exceptional_probe_contract_checks_weights_and_control_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract = TestLearner()
+    learner = MockLearner()
+    monkeypatch.setattr(learner, "_reset", lambda weights: None)
+    monkeypatch.setattr(learner, "load_state_dict", lambda state: None)
+    monkeypatch.setattr(contract, "make_learner", lambda: learner)
+    with pytest.raises(AssertionError):
+        contract.test_learner_exceptional_cleanup()

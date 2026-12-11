@@ -538,7 +538,6 @@ class CorpusSource:
 
 
 class StatefulLearner:
-    mode: ClassVar[ProbeMode] = ProbeMode.STATEFUL
     config_schema: ClassVar[type[BaseModel]] = LearnerParams
     factory_params: ClassVar[list[LearnerParams]] = []
     restored_paths: ClassVar[list[Path]] = []
@@ -546,6 +545,7 @@ class StatefulLearner:
     def __init__(self, *, step_size: float) -> None:
         self.step_size = step_size
         self.weight = 4.0
+        self.completed_steps = 0
 
     @classmethod
     def from_config(cls, params: LearnerParams) -> StatefulLearner:
@@ -563,9 +563,42 @@ class StatefulLearner:
         steps: int,
         seed: int,
     ) -> ProbeArtifacts:
+        weight, control = self.weight, self.state_dict()
+        try:
+            return self.train_step(
+                examples,
+                eval_batches=eval_batches,
+                request=request,
+                steps=steps,
+                seed=seed,
+            )
+        finally:
+            self.weight = weight
+            self.load_state_dict(control)
+
+    def evaluate(self, examples: tuple[Example, ...]) -> Any:
+        interfaces = importlib.import_module("litl.core.interfaces")
+        result_type = getattr(interfaces, "EvalResult", None)
+        assert result_type is not None, "EvalResult must be a core record"
+        return result_type(
+            loss=self.weight,
+            per_example_losses=tuple(self.weight for _ in examples),
+            flops=0.0,
+        )
+
+    def train_step(
+        self,
+        examples: tuple[Example, ...],
+        *,
+        eval_batches: dict[str, tuple[Example, ...]],
+        request: ArtifactRequest,
+        steps: int,
+        seed: int,
+    ) -> ProbeArtifacts:
         assert request.train_loss_curve
         before = self.weight
         self.weight -= self.step_size * steps
+        self.completed_steps += steps
         return ProbeArtifacts(
             pre_eval_losses=dict.fromkeys(eval_batches, before),
             post_eval_losses=dict.fromkeys(eval_batches, self.weight),
@@ -574,9 +607,16 @@ class StatefulLearner:
             learner_steps=steps,
         )
 
+    def state_dict(self) -> dict[str, Any]:
+        return {"completed_steps": self.completed_steps}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.completed_steps = state["completed_steps"]
+
     def snapshot(self, output_dir: Path) -> CheckpointRef:
         output_dir.mkdir(parents=True, exist_ok=True)
         (output_dir / "weights.json").write_text(json.dumps({"weight": self.weight}))
+        (output_dir / "control.json").write_text(json.dumps(self.state_dict()))
         return CheckpointRef(output_dir)
 
     def restore(self, checkpoint: CheckpointRef) -> None:
@@ -584,6 +624,7 @@ class StatefulLearner:
             "weight"
         ]
         self.restored_paths.append(checkpoint.path)
+        self.load_state_dict(json.loads((checkpoint.path / "control.json").read_text()))
 
 
 class GainSignal:
@@ -748,6 +789,7 @@ def test_cli_five_step_search_writes_artifacts_and_instantiates_typed_plugins(
     manifest = _strict_json(run_dir / "manifest.json")
     assert manifest["recipe"] == recipe.model_dump(mode="json")
     assert manifest["seed"] == 11
+    assert manifest["recipe"]["loop"]["probe_mode"] == ProbeMode.STATEFUL.value
     assert manifest["canonical_hash"] == recipe.canonical_hash()
     events = _step_records(run_dir)
     assert [row["step"] for row in events] == list(range(5))

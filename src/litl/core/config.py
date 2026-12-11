@@ -105,6 +105,8 @@ class LoopConfig(BaseModel):
 
     Steps are zero-based; intervals trigger on completed steps (step + 1).
     sample_log_every=None disables sample logging. seed anchors per-step seeds.
+    probe_mode selects train_step (STATEFUL, the default) or probe (STATELESS)
+    and participates in recipe hashes and resume compatibility.
 
     Raises:
         pydantic.ValidationError: A count is nonpositive or fields are invalid.
@@ -114,6 +116,7 @@ class LoopConfig(BaseModel):
 
     batch_size: int = Field(gt=0)
     probe_steps: int = Field(default=1, gt=0)
+    probe_mode: ProbeMode = ProbeMode.STATEFUL
     checkpoint_every: int = Field(default=50, gt=0)
     sample_log_every: int | None = Field(default=None, gt=0)
     seed: int = 42
@@ -171,8 +174,8 @@ class RecipeConfig(BaseModel):
         """Hash the canonical recipe excluding only stopping-budget bounds.
 
         Resolve plugin defaults before fingerprinting. Budget changes may resume
-        an existing trajectory; seed, slot, or plugin-parameter changes require
-        a new run. All other recipe fields remain part of its identity.
+        an existing trajectory; seed, probe_mode, slot, or plugin-parameter
+        changes require a new run. All other fields remain part of its identity.
         """
         canonical = json.dumps(
             self.model_dump(mode="json", exclude={"budget"}),
@@ -276,7 +279,7 @@ def validate_recipe(
     source_cls, source_params = _validate_slot(
         recipe.source, SlotKind.SOURCE, "source", registry
     )
-    learner_cls, learner_params = _validate_slot(
+    _, learner_params = _validate_slot(
         recipe.learner, SlotKind.LEARNER, "learner", registry
     )
     signal_cls, signal_params = _validate_slot(
@@ -312,11 +315,11 @@ def validate_recipe(
         )
     if (
         getattr(signal_cls, "requires_stateful_probe", False)
-        and learner_cls.mode != ProbeMode.STATEFUL
+        and recipe.loop.probe_mode is not ProbeMode.STATEFUL
     ):
         raise RecipeValidationError(
-            f"Signal {recipe.signal.type!r} requires a stateful probe, but learner "
-            f"{recipe.learner.type!r} has mode {learner_cls.mode!r}"
+            f"Signal {recipe.signal.type!r} requires loop.probe_mode='stateful', "
+            f"got {recipe.loop.probe_mode.value!r}"
         )
     return ValidatedRecipe(
         recipe=recipe,

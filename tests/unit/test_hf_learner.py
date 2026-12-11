@@ -1,22 +1,8 @@
-"""Step 9 Pass A: offline acceptance tests; no learner implementation in this pass.
+"""Step 9.5 Pass A: explicit learner verbs and Step 9 audit regressions.
 
-The requested API is litl.learners.hf:HFLearner, entry point litl.learners/hf.
-LADDER still specifies litl.plugins.learners.hf_learner and hf_stateless/hf_stateful;
-DESIGN/LADDER prescribe no additional configuration fields. Follow this prompt's
-nine fields, without editing those documents or packaging in Pass A.
-
-Core Capability has only source operations: FILTERABLE, CONDITIONABLE, TRAINABLE.
-Learner semantics therefore use ProbeMode, not invented capability enum members.
-Core ProbeArtifacts has pre_eval_losses/post_eval_losses, not loss_before/after;
-hooks go through ArtifactRequest.hooks, not a new probe keyword. The additional
-EvalResult(loss, flops), TorchProbeHook.__call__(ctx), and ProbeHookContext
-(loss, parameters, generator) are expected exports of the HF learner module.
-The existing Learner protocol requires mode metadata on the concrete class too.
-Control state is plain; snapshots must include it because the driver restores
-learners through snapshot/restore, without calling load_state_dict separately.
-
-All learner imports happen at test execution, including the typed hook factory.
-Backend inspection is test-only and does not prescribe learner private fields.
+New symbols are resolved during test execution so the red pass collects cleanly.
+All backend models/tokenizers are local and deterministic. Backend inspection is
+test-only and does not prescribe learner private fields.
 """
 
 import gc
@@ -38,7 +24,7 @@ from dataclasses import asdict, dataclass, field, replace
 from importlib import metadata
 from pathlib import Path
 from types import ModuleType
-from typing import Any, ClassVar, Literal, cast, get_type_hints
+from typing import Any, ClassVar, cast, get_type_hints
 
 import numpy as np
 import pytest
@@ -54,7 +40,6 @@ from litl.core.interfaces import (
     HookSpec,
     Learner,
     ProbeArtifacts,
-    ProbeMode,
     Provenance,
 )
 from litl.core.registry import PluginRegistry, SlotKind
@@ -62,7 +47,7 @@ from litl.core.store import dumps_plain, loads_plain
 from litl.testing.contracts import LearnerContractTests
 
 ROOT = Path(__file__).resolve().parents[2]
-MODES = (ProbeMode.STATELESS, ProbeMode.STATEFUL)
+VERBS = ("probe", "train_step")
 
 
 @pytest.fixture
@@ -288,13 +273,12 @@ def learner_factory(
     monkeypatch.setattr(torch.optim.AdamW, "__init__", initialize)
     monkeypatch.setattr(torch.optim.AdamW, "step", step)
 
-    def make(mode: ProbeMode = ProbeMode.STATELESS, **overrides: Any) -> LearnerHarness:
+    def make(**overrides: Any) -> LearnerHarness:
         config = hf_module.HFLearnerConfig.model_validate(
             {
                 "model": str(tiny_gpt2),
                 "dtype": "float32",
                 "device": "cpu",
-                "mode": mode.value,
                 "lr": 0.001,
                 "weight_decay": 0.0,
                 "max_grad_norm": 1.0,
@@ -327,9 +311,12 @@ def _probe(
     hooks: tuple[HookSpec, ...] = (),
     steps: int = 2,
     seed: int = 17,
+    verb: str = "probe",
 ) -> ProbeArtifacts:
     examples = _batch() if batch is None else batch
-    result = learner.probe(
+    operation = getattr(learner, verb, None)
+    assert callable(operation), f"Learner must expose {verb}()"
+    result = operation(
         examples,
         eval_batches={"batch": examples},
         steps=steps,
@@ -351,10 +338,12 @@ def _losses(result: ProbeArtifacts) -> Any:
     )
 
 
-def _manual_loss(model: Any, batch: tuple[Example, ...]) -> tuple[float, float]:
+def _manual_loss(
+    model: Any, batch: tuple[Example, ...]
+) -> tuple[float, tuple[float, ...]]:
     """Independent unpadded forwards: sum CE / valid targets, not mean of rows."""
     torch = _backend("torch")
-    training = model.training
+    modes = tuple((module, module.training) for module in model.modules())
     sums: list[float] = []
     counts: list[int] = []
     try:
@@ -376,10 +365,11 @@ def _manual_loss(model: Any, batch: tuple[Example, ...]) -> tuple[float, float]:
                 sums.append(float(loss_sum))
                 counts.append(len(tokens) - 1)
     finally:
-        model.train(training)
-    return sum(sums) / sum(counts), sum(
+        for module, training in modes:
+            module.training = training
+    return sum(sums) / sum(counts), tuple(
         s / n for s, n in zip(sums, counts, strict=True)
-    ) / len(sums)
+    )
 
 
 def _hutchinson(refs: list[weakref.ReferenceType[Any]] | None = None) -> HookSpec:
@@ -480,13 +470,12 @@ def test_schema_and_explicit_class_metadata(hf_module: ModuleType) -> None:
         "model",
         "dtype",
         "device",
-        "mode",
         "lr",
         "weight_decay",
         "max_grad_norm",
         "inner_steps",
     }
-    assert get_type_hints(schema)["mode"] == Literal["stateless", "stateful"]
+    assert "mode" not in get_type_hints(schema)
     hints = get_type_hints(cls)
     for name, expected in {
         "capabilities": ClassVar[frozenset[Capability]],
@@ -499,7 +488,7 @@ def test_schema_and_explicit_class_metadata(hf_module: ModuleType) -> None:
     assert cls.is_deterministic is True
     assert isinstance(cls.cache_version, str) and cls.cache_version
     config = schema.model_validate({"model": "offline/local-model"})
-    assert config.mode in ("stateless", "stateful")
+    assert not hasattr(cls, "mode")
     assert config.inner_steps >= 1 and config.lr > 0 and config.weight_decay >= 0
     assert config.max_grad_norm > 0
     with pytest.raises(ValidationError, match="extra_forbidden"):
@@ -516,6 +505,8 @@ def test_schema_and_explicit_class_metadata(hf_module: ModuleType) -> None:
         ("device", ""),
         ("dtype", "float7"),
         ("mode", "other"),
+        ("mode", "stateless"),
+        ("mode", "stateful"),
         ("lr", 0),
         ("lr", -0.1),
         ("weight_decay", -0.1),
@@ -547,21 +538,27 @@ def test_hf_entrypoint_is_declared_and_discoverable(hf_module: ModuleType) -> No
     assert PluginRegistry().get(SlotKind.LEARNER, "hf") is hf_module.HFLearner
 
 
-def test_modes_are_independent_and_use_existing_enum(
+def test_from_config_returns_direct_hflearner_without_mode_subclass(
     learner_factory: Callable[..., LearnerHarness],
+    hf_module: ModuleType,
 ) -> None:
-    left, right = (
-        learner_factory(ProbeMode.STATELESS),
-        learner_factory(ProbeMode.STATEFUL),
-    )
-    for harness, mode in ((left, ProbeMode.STATELESS), (right, ProbeMode.STATEFUL)):
-        assert harness.learner.mode is mode
-        assert type(harness.learner).mode is mode
-        # Source-only Capability members cannot express statelessness.
+    left, right = learner_factory(), learner_factory()
+    assert not hasattr(hf_module, "_StatefulHFLearner")
+    for harness in (left, right):
+        assert type(harness.learner) is hf_module.HFLearner
+        assert not hasattr(harness.learner, "mode")
         assert harness.learner.capabilities == frozenset()
-    assert left.learner.mode is ProbeMode.STATELESS, (
-        "Constructing another mode must not mutate class metadata"
-    )
+        for verb in (
+            "evaluate",
+            "probe",
+            "train_step",
+            "state_dict",
+            "load_state_dict",
+            "snapshot",
+            "restore",
+        ):
+            assert callable(getattr(harness.learner, verb, None)), verb
+    assert left.model is not right.model
 
 
 def test_exported_hook_interface_is_typed(hf_module: ModuleType) -> None:
@@ -575,12 +572,12 @@ def test_exported_hook_interface_is_typed(hf_module: ModuleType) -> None:
 
 
 @pytest.mark.parametrize("padded", [False, True])
-def test_evaluate_and_probe_use_exact_token_sum_loss(
+def test_evaluate_and_train_step_use_exact_token_sum_and_per_example_loss(
     learner_factory: Callable[..., LearnerHarness],
     hf_module: ModuleType,
     padded: bool,
 ) -> None:
-    harness = learner_factory(ProbeMode.STATEFUL)
+    harness = learner_factory()
     batch = _batch()
     if padded:
         batch = tuple(
@@ -594,7 +591,8 @@ def test_evaluate_and_probe_use_exact_token_sum_loss(
             )
             for ex in batch
         )
-    before, row_mean = _manual_loss(harness.model, batch)
+    before, per_example = _manual_loss(harness.model, batch)
+    row_mean = sum(per_example) / len(per_example)
     assert abs(before - row_mean) > 1e-4, (
         "Fixture must expose incorrect averaging of rows"
     )
@@ -602,8 +600,13 @@ def test_evaluate_and_probe_use_exact_token_sum_loss(
     assert isinstance(evaluation, hf_module.EvalResult)
     assert type(evaluation.loss) is float and math.isfinite(evaluation.loss)
     assert evaluation.loss == pytest.approx(before, abs=1e-5, rel=0)
+    assert hasattr(evaluation, "per_example_losses"), "EvalResult needs per-example CE"
+    assert type(evaluation.per_example_losses) is tuple
+    assert len(evaluation.per_example_losses) == len(batch)
+    assert all(type(value) is float for value in evaluation.per_example_losses)
+    assert evaluation.per_example_losses == pytest.approx(per_example, abs=1e-5, rel=0)
     original = deepcopy(batch)
-    result = _probe(harness.learner, batch)
+    result = _probe(harness.learner, batch, verb="train_step")
     after, _ = _manual_loss(harness.model, batch)
     assert result.pre_eval_losses == pytest.approx({"batch": before}, abs=1e-5, rel=0)
     assert result.post_eval_losses == pytest.approx({"batch": after}, abs=1e-5, rel=0)
@@ -614,13 +617,17 @@ def test_evaluate_and_probe_use_exact_token_sum_loss(
 
 
 @pytest.mark.parametrize("padded", [False, True])
-@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("verb", VERBS)
+@pytest.mark.parametrize("with_hooks", [False, True])
+@pytest.mark.parametrize("evaluations", ["none", "pre", "post", "both"])
 def test_flops_count_nonpadding_input_tokens(
     learner_factory: Callable[..., LearnerHarness],
-    mode: ProbeMode,
+    verb: str,
     padded: bool,
+    with_hooks: bool,
+    evaluations: str,
 ) -> None:
-    harness = learner_factory(mode)
+    harness = learner_factory()
     batch = _batch()
     if padded:
         batch = tuple(
@@ -639,31 +646,50 @@ def test_flops_count_nonpadding_input_tokens(
     evaluation = harness.learner.evaluate(batch)
     assert type(evaluation.flops) is float
     assert evaluation.flops == estimate_forward_flops(parameters, 26)
-    result = harness.learner.probe(
+    operation = getattr(harness.learner, verb, None)
+    assert callable(operation), f"Learner must expose {verb}()"
+    pre, post = evaluations in ("pre", "both"), evaluations in ("post", "both")
+    result = operation(
         batch,
-        eval_batches={},
+        # Two differently sized eval batches catch counting training tokens here.
+        eval_batches={"short": batch[:1], "all": batch},
         steps=3,
         seed=17,
-        request=ArtifactRequest(train_loss_curve=True),
+        request=ArtifactRequest(
+            train_loss_curve=True,
+            pre_eval_losses=pre,
+            post_eval_losses=post,
+            hooks=(_hutchinson(),) if with_hooks else (),
+        ),
     )
-    assert type(result.flops) is float
-    assert result.flops == estimate_train_flops(parameters, 26) * 3
+    train_flops = estimate_train_flops(parameters, 26) * 3
+    eval_flops = estimate_forward_flops(parameters, 6 + 26) * (int(pre) + int(post))
+    assert getattr(result, "train_flops", None) == train_flops
+    assert getattr(result, "eval_flops", None) == eval_flops
+    assert type(result.train_flops) is type(result.eval_flops) is float
+    assert bool(result.pre_eval_losses) is pre
+    assert bool(result.post_eval_losses) is post
+    if with_hooks:
+        assert result.flops is None, "Hook derivative FLOPs are still unknown"
+    else:
+        assert type(result.flops) is float
+        assert result.flops == result.train_flops + result.eval_flops
     assert result.learner_steps == len(result.train_loss_curve) == 3
 
 
-@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("verb", VERBS)
 def test_stored_tokens_override_changed_display_text(
     learner_factory: Callable[..., LearnerHarness],
     monkeypatch: pytest.MonkeyPatch,
-    mode: ProbeMode,
+    verb: str,
 ) -> None:
-    left, right = learner_factory(mode), learner_factory(mode)
+    left, right = learner_factory(), learner_factory()
     batch = _batch()
     altered = tuple(
         replace(ex, payload={**ex.payload, "text": "unrelated " * 100}) for ex in batch
     )
     expected_eval = left.learner.evaluate(batch)
-    expected = _probe(left.learner, batch)
+    expected = _probe(left.learner, batch, verb=verb)
 
     def forbidden(*args: Any, **kwargs: Any) -> Any:
         pytest.fail("Stored token_ids must bypass tokenization of display text")
@@ -672,7 +698,7 @@ def test_stored_tokens_override_changed_display_text(
     for name in ("__call__", "encode", "encode_plus", "batch_encode_plus", "tokenize"):
         monkeypatch.setattr(tokenizer, name, forbidden)
     actual_eval = right.learner.evaluate(altered)
-    actual = _probe(right.learner, altered)
+    actual = _probe(right.learner, altered, verb=verb)
     assert _bits(actual_eval.loss) == _bits(expected_eval.loss)
     assert actual_eval.flops == expected_eval.flops
     assert _bits(asdict(actual)) == _bits(asdict(expected))
@@ -680,47 +706,53 @@ def test_stored_tokens_override_changed_display_text(
     assert right.last_step_gradients == left.last_step_gradients
 
 
-@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("verb", VERBS)
 def test_plain_text_without_token_ids_matches_equivalent_stored_tokens(
     learner_factory: Callable[..., LearnerHarness],
-    mode: ProbeMode,
+    verb: str,
 ) -> None:
-    left, right = learner_factory(mode), learner_factory(mode)
+    left, right = learner_factory(), learner_factory()
     tokens = _batch()
     text = tuple(replace(ex, payload={"text": ex.payload["text"]}) for ex in tokens)
     expected, actual = left.learner.evaluate(tokens), right.learner.evaluate(text)
     assert actual.loss == pytest.approx(expected.loss, abs=1e-5, rel=0)
     assert actual.flops == expected.flops
-    assert _bits(asdict(_probe(left.learner, tokens))) == _bits(
-        asdict(_probe(right.learner, text))
+    assert _bits(asdict(_probe(left.learner, tokens, verb=verb))) == _bits(
+        asdict(_probe(right.learner, text, verb=verb))
     )
     assert left.state() == right.state()
 
 
 @pytest.mark.parametrize("training", [True, False])
-@pytest.mark.parametrize("mode", MODES)
 def test_evaluate_preserves_weights_adamw_gradients_mode_and_all_rngs(
     learner_factory: Callable[..., LearnerHarness],
-    mode: ProbeMode,
     training: bool,
 ) -> None:
     torch = _backend("torch")
-    harness = learner_factory(mode)
-    _probe(harness.learner)  # Nonempty moment buffers in stateful mode.
+    harness = learner_factory()
+    _probe(harness.learner, verb="train_step")
+    assert harness.optimizer.state, "Evaluate must preserve populated AdamW moments"
     harness.model.train(training)
+    # Mixed module flags catch implementations that restore only the root mode.
+    next(iter(harness.model.children())).training = not training
     for parameter in harness.model.parameters():
         parameter.grad = torch.full_like(parameter, 0.125)
+    gradient_ids = tuple(id(p.grad) for p in harness.model.parameters())
     before, rng = harness.state(), _rng()
     evaluation = harness.learner.evaluate(_batch())
     assert math.isfinite(evaluation.loss)
     assert harness.state() == before
+    assert tuple(id(p.grad) for p in harness.model.parameters()) == gradient_ids
     assert _rng() == rng
 
 
-def test_stateless_probes_repeat_and_restore_weights_and_adamw(
+def test_probes_repeat_and_restore_weights_adamw_and_control(
     learner_factory: Callable[..., LearnerHarness],
 ) -> None:
-    harness = learner_factory(ProbeMode.STATELESS)
+    harness = learner_factory()
+    _probe(harness.learner, verb="train_step")
+    assert harness.optimizer.state
+    harness.step_states.clear()
     before, rng = harness.state(), _rng()
     first = _probe(harness.learner, hooks=(_hutchinson(),))
     first_step_states = deepcopy(harness.step_states)
@@ -733,12 +765,43 @@ def test_stateless_probes_repeat_and_restore_weights_and_adamw(
     assert _rng() == rng
 
 
-def test_stateful_probes_advance_weights_and_adamw_moments(
+def test_probe_rolls_back_a_late_optimizer_exception(
+    learner_factory: Callable[..., LearnerHarness],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = learner_factory()
+    _probe(harness.learner, verb="train_step")
+    assert harness.optimizer.state
+    before, rng = harness.state(), _rng()
+    original_step = harness.optimizer.step
+    updates: list[int] = []
+
+    def failing_step(*args: Any, **kwargs: Any) -> Any:
+        result = original_step(*args, **kwargs)
+        updates.append(len(updates))
+        if len(updates) == 2:
+            raise RuntimeError("deliberate failure after AdamW mutation")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(harness.optimizer, "step", failing_step)
+        with pytest.raises(RuntimeError, match="after AdamW mutation"):
+            _probe(harness.learner, steps=3)
+    assert updates == [0, 1]
+    assert harness.state() == before
+    assert _rng() == rng
+    assert _handles(harness.model) == 0
+
+
+def test_train_steps_advance_weights_adamw_and_completed_steps(
     learner_factory: Callable[..., LearnerHarness],
 ) -> None:
-    harness = learner_factory(ProbeMode.STATEFUL)
+    harness = learner_factory()
+    model, optimizer_object = harness.model, harness.optimizer
+    parameter_ids = tuple(id(p) for p in model.parameters())
     initial = _bits(harness.model.state_dict())
-    first = _probe(harness.learner)
+    first = _probe(harness.learner, verb="train_step")
+    assert harness.learner.state_dict()["completed_steps"] == 2
     weights, optimizer = (
         _bits(harness.model.state_dict()),
         _bits(harness.optimizer.state_dict()),
@@ -746,7 +809,8 @@ def test_stateful_probes_advance_weights_and_adamw_moments(
     assert weights != initial and harness.optimizer.state
     first_steps = [float(state["step"]) for state in harness.optimizer.state.values()]
     assert first_steps and set(first_steps) == {2.0}
-    second = _probe(harness.learner)
+    second = _probe(harness.learner, verb="train_step")
+    assert harness.learner.state_dict()["completed_steps"] == 4
     assert _bits(harness.model.state_dict()) != weights
     assert _bits(harness.optimizer.state_dict()) != optimizer
     assert second.pre_eval_losses != first.pre_eval_losses
@@ -754,14 +818,96 @@ def test_stateful_probes_advance_weights_and_adamw_moments(
     for state in harness.optimizer.state.values():
         assert {"step", "exp_avg", "exp_avg_sq"} <= state.keys()
         assert float(state["step"]) == 4.0
+    assert harness.model is model and harness.optimizer is optimizer_object
+    assert tuple(id(p) for p in model.parameters()) == parameter_ids
 
 
-@pytest.mark.parametrize("mode", MODES)
+def test_train_step_avoids_full_weight_and_adamw_backups_used_by_probe(
+    learner_factory: Callable[..., LearnerHarness],
+    hf_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import copy
+
+    torch = _backend("torch")
+    harness = learner_factory()
+    _probe(harness.learner, verb="train_step", steps=1)
+    assert harness.optimizer.state
+    weight_pointers = {t.data_ptr() for t in harness.model.state_dict().values()}
+    cloned_weights: set[int] = set()
+    optimizer_copies: list[object] = []
+    original_clone, original_deepcopy = torch.Tensor.clone, copy.deepcopy
+
+    def clone(tensor: Any, *args: Any, **kwargs: Any) -> Any:
+        if tensor.data_ptr() in weight_pointers:
+            cloned_weights.add(tensor.data_ptr())
+        return original_clone(tensor, *args, **kwargs)
+
+    def deepcopy_spy(value: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(value, dict) and {"state", "param_groups"} <= value.keys():
+            optimizer_copies.append(object())
+        return original_deepcopy(value, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "clone", clone)
+        patch.setattr(copy, "deepcopy", deepcopy_spy)
+        # Also intercept a `from copy import deepcopy` alias in the adapter.
+        for name, value in tuple(vars(hf_module).items()):
+            if value is original_deepcopy:
+                patch.setattr(hf_module, name, deepcopy_spy)
+        before = harness.state()
+        _probe(harness.learner, steps=1)
+        assert harness.state() == before
+        assert cloned_weights == weight_pointers, "Probe needs a full weight backup"
+        assert optimizer_copies, "Probe must preserve populated AdamW state"
+        cloned_weights.clear()
+        optimizer_copies.clear()
+        _probe(harness.learner, verb="train_step", steps=1)
+        assert harness.state() != before
+        assert cloned_weights != weight_pointers, "train_step cloned the full model"
+        assert not optimizer_copies, "train_step deep-copied the AdamW state"
+
+
+@pytest.mark.parametrize("verb", VERBS)
+def test_three_updates_run_hook_factory_and_callback_once_before_final_update(
+    learner_factory: Callable[..., LearnerHarness],
+    verb: str,
+) -> None:
+    from litl.learners.hf import ProbeHookContext, TorchProbeHook
+
+    harness = learner_factory()
+    calls: list[tuple[str, int]] = []
+
+    def factory() -> TorchProbeHook:
+        calls.append(("factory", len(harness.step_states)))
+
+        def hook(ctx: ProbeHookContext) -> float:
+            calls.append(("callback", len(harness.step_states)))
+            return float(ctx.loss.detach())
+
+        return hook
+
+    result = _probe(
+        harness.learner,
+        verb=verb,
+        steps=3,
+        hooks=(HookSpec("final-step", "1", "timing", factory),),
+    )
+    assert len(harness.step_states) == result.learner_steps == 3
+    assert calls == [("factory", 2), ("callback", 2)]
+    assert result.hook_results["final-step"] == pytest.approx(
+        result.train_loss_curve[-1],
+        abs=1e-5,
+        rel=0,
+    )
+
+
+@pytest.mark.parametrize("verb", VERBS)
 def test_control_state_roundtrips_without_owning_backend_tensors(
     learner_factory: Callable[..., LearnerHarness],
-    mode: ProbeMode,
+    verb: str,
 ) -> None:
-    harness = learner_factory(mode)
+    harness = learner_factory()
     for _ in range(2):
         control = harness.learner.state_dict()
         assert type(control) is dict
@@ -769,7 +915,7 @@ def test_control_state_roundtrips_without_owning_backend_tensors(
         json.dumps(control, allow_nan=False)
         restored = loads_plain(dumps_plain(control))
         assert restored == control
-        _probe(harness.learner)
+        _probe(harness.learner, verb=verb)
         backend = _bits((harness.model.state_dict(), harness.optimizer.state_dict()))
         harness.learner.load_state_dict(restored)
         assert harness.learner.state_dict() == control
@@ -779,27 +925,26 @@ def test_control_state_roundtrips_without_owning_backend_tensors(
         )
 
 
-@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("verb", VERBS)
 def test_snapshot_restores_exact_branch_including_nonempty_adamw_state(
     learner_factory: Callable[..., LearnerHarness],
-    mode: ProbeMode,
+    verb: str,
     tmp_path: Path,
 ) -> None:
-    harness = learner_factory(mode)
-    _probe(harness.learner)
-    if mode is ProbeMode.STATEFUL:
-        assert harness.optimizer.state, "Warm up moment buffers before checkpointing"
+    harness = learner_factory()
+    _probe(harness.learner, verb="train_step")
+    assert harness.optimizer.state, "Warm up moment buffers before checkpointing"
     checkpoint = harness.learner.snapshot(tmp_path / "checkpoint")
     assert isinstance(checkpoint, CheckpointRef) and checkpoint.path.exists()
     assert checkpoint.path.resolve().is_relative_to((tmp_path / "checkpoint").resolve())
     before = harness.state()
-    expected = _probe(harness.learner, hooks=(_hutchinson(),), seed=29)
+    expected = _probe(harness.learner, verb=verb, hooks=(_hutchinson(),), seed=29)
     post, step_state = harness.state(), deepcopy(harness.step_states[-1])
-    _probe(harness.learner, seed=41)
+    _probe(harness.learner, verb=verb, seed=41)
     # Do not separately restore control state: the driver doesn't do that either.
     harness.learner.restore(checkpoint)
     assert harness.state() == before
-    actual = _probe(harness.learner, hooks=(_hutchinson(),), seed=29)
+    actual = _probe(harness.learner, verb=verb, hooks=(_hutchinson(),), seed=29)
     assert _bits(asdict(actual)) == _bits(asdict(expected))
     assert harness.state() == post
     assert harness.step_states[-1] == step_state
@@ -810,8 +955,8 @@ def test_snapshot_uses_safetensors_and_safe_cpu_adamw_serialization(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    harness = learner_factory(ProbeMode.STATEFUL)
-    _probe(harness.learner)
+    harness = learner_factory()
+    _probe(harness.learner, verb="train_step")
     torch = _backend("torch")
     original_save, original_load = torch.save, torch.load
     saved_optimizer: list[Any] = []
@@ -851,17 +996,17 @@ def test_snapshot_uses_safetensors_and_safe_cpu_adamw_serialization(
     assert loaded_optimizer == saved_optimizer
 
 
-@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("verb", VERBS)
 def test_second_order_hook_preserves_backward_step_gradients_weights_losses_and_rng(
     learner_factory: Callable[..., LearnerHarness],
-    mode: ProbeMode,
+    verb: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     torch = _backend("torch")
-    left, right = learner_factory(mode), learner_factory(mode)
-    # Start with live AdamW moments in stateful mode on both branches.
-    _probe(left.learner)
-    _probe(right.learner)
+    left, right = learner_factory(), learner_factory()
+    # Start with live AdamW moments on both branches.
+    _probe(left.learner, verb="train_step")
+    _probe(right.learner, verb="train_step")
     assert left.state() == right.state()
     captured: list[list[Any]] = []
     artifacts: list[ProbeArtifacts] = []
@@ -882,7 +1027,7 @@ def test_second_order_hook_preserves_backward_step_gradients_weights_losses_and_
         rng = _rng()
         with monkeypatch.context() as patch:
             patch.setattr(torch.autograd, "backward", backward)
-            artifacts.append(_probe(harness.learner, hooks=hooks))
+            artifacts.append(_probe(harness.learner, verb=verb, hooks=hooks))
         assert _rng() == rng
         assert len(backward_gradients) == 2
         assert all(
@@ -918,22 +1063,23 @@ def _live_tensors() -> tuple[int, int]:
     return len(tensors), sum(t.grad_fn is not None for t in tensors)
 
 
-@pytest.mark.parametrize("mode", MODES)
-def test_twenty_second_order_probes_release_every_graph_and_probe_tensor(
+@pytest.mark.parametrize("verb", VERBS)
+def test_twenty_second_order_calls_release_every_graph_and_probe_tensor(
     learner_factory: Callable[..., LearnerHarness],
-    mode: ProbeMode,
+    verb: str,
 ) -> None:
-    harness = learner_factory(mode)
+    harness = learner_factory()
     refs: list[weakref.ReferenceType[Any]] = []
     hook = _hutchinson(refs)
-    _probe(harness.learner, hooks=(hook,))  # Warm up AdamW and backend caches.
+    # Warm up AdamW and backend caches.
+    _probe(harness.learner, verb=verb, hooks=(hook,))
     baseline = _live_tensors()
     assert refs and all(ref() is None for ref in refs)
-    assert baseline[1] == 0, "No graph-owning tensors may survive probe()"
+    assert baseline[1] == 0, f"No graph-owning tensors may survive {verb}()"
     refs.clear()
     counts: list[tuple[int, int]] = []
     for index in range(20):
-        result = _probe(harness.learner, hooks=(hook,), seed=100 + index)
+        result = _probe(harness.learner, verb=verb, hooks=(hook,), seed=100 + index)
         _assert_plain(result.hook_results)
         del result
         counts.append(_live_tensors())
@@ -947,34 +1093,53 @@ def test_twenty_second_order_probes_release_every_graph_and_probe_tensor(
     )
 
 
-@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("verb", VERBS)
 @pytest.mark.parametrize("kind", ["backward", "parameter", "tensor", "exception"])
 def test_rogue_hooks_fail_loudly_and_leave_learner_uncorrupted(
     learner_factory: Callable[..., LearnerHarness],
-    mode: ProbeMode,
+    verb: str,
     kind: str,
 ) -> None:
-    left, right = learner_factory(mode), learner_factory(mode)
-    _probe(left.learner)
-    _probe(right.learner)
+    left, right = learner_factory(), learner_factory()
+    _probe(left.learner, verb="train_step")
+    _probe(right.learner, verb="train_step")
     before, rng, live = left.state(), _rng(), _live_tensors()
+    optimizer_before = _bits(left.optimizer.state_dict())
+    control_before = deepcopy(left.learner.state_dict())
+    completed_updates = len(left.step_states)
 
     def invoke_bad_hook() -> None:
         # Keep the exception traceback scoped here; the test must not retain it.
         with pytest.raises((RuntimeError, ValueError)) as caught:
-            _probe(left.learner, hooks=(_rogue(kind),))
+            _probe(
+                left.learner,
+                verb=verb,
+                hooks=(_rogue(kind),),
+                steps=3 if verb == "probe" else 1,
+            )
         assert str(caught.value).strip(), "Hook rejection needs an actionable error"
 
     invoke_bad_hook()
-    assert left.state() == before
+    assert _bits(left.optimizer.state_dict()) == optimizer_before
+    assert left.learner.state_dict() == control_before
+    if verb == "probe":
+        assert left.state() == before
+        assert len(left.step_states) == completed_updates + 2, (
+            "Fail on the final hook after two real updates, then roll everything back"
+        )
+    else:
+        assert len(left.step_states) == completed_updates, (
+            "A rogue hook must be rejected before AdamW.step()"
+        )
     assert _rng() == rng
     assert _handles(left.model) == 0
     assert _live_tensors() == live
-    expected, actual = _probe(right.learner), _probe(left.learner)
-    assert _bits(asdict(actual)) == _bits(asdict(expected))
-    assert left.state() == right.state(), (
-        "A valid probe must still work after rejection"
-    )
+    if verb == "probe":
+        expected, actual = _probe(right.learner), _probe(left.learner)
+        assert _bits(asdict(actual)) == _bits(asdict(expected))
+        assert left.state() == right.state(), (
+            "A valid probe must still work after rejection"
+        )
 
 
 @pytest.mark.parametrize(
@@ -995,13 +1160,14 @@ def test_invalid_examples_fail_before_mutation(
     learner_factory: Callable[..., LearnerHarness],
     payload: dict[str, Any],
 ) -> None:
-    harness = learner_factory(ProbeMode.STATEFUL)
-    _probe(harness.learner)
+    harness = learner_factory()
+    _probe(harness.learner, verb="train_step")
     bad = (_batch()[0], replace(_batch()[1], payload=payload))
     before, rng = harness.state(), _rng()
     for action in (
         lambda: harness.learner.evaluate(bad),
         lambda: _probe(harness.learner, bad),
+        lambda: _probe(harness.learner, bad, verb="train_step"),
     ):
         with pytest.raises((ValueError, TypeError)) as caught:
             action()
@@ -1012,21 +1178,19 @@ def test_invalid_examples_fail_before_mutation(
 def test_clipping_is_applied_to_actual_step_gradients(
     learner_factory: Callable[..., LearnerHarness],
 ) -> None:
-    harness = learner_factory(ProbeMode.STATEFUL, max_grad_norm=0.02)
-    _probe(harness.learner, steps=1)
+    harness = learner_factory(max_grad_norm=0.02)
+    _probe(harness.learner, verb="train_step", steps=1)
     assert 0 < harness.step_grad_norm <= 0.02 + 1e-6
 
 
-class _HFContracts(LearnerContractTests):
-    probe_mode: ClassVar[ProbeMode]
-
+class TestHFContracts(LearnerContractTests):
     @pytest.fixture(autouse=True)
     def setup_factory(self, learner_factory: Callable[..., LearnerHarness]) -> None:
         self.factory = learner_factory
         self.harnesses: dict[int, LearnerHarness] = {}
 
     def make_learner(self) -> Learner:
-        harness = self.factory(self.probe_mode)
+        harness = self.factory()
         self.harnesses[id(harness.learner)] = harness
         return cast(Learner, harness.learner)
 
@@ -1057,19 +1221,11 @@ class _HFContracts(LearnerContractTests):
         return _backend("torch").get_rng_state().numpy().copy()
 
 
-class TestHFStatelessContracts(_HFContracts):
-    probe_mode = ProbeMode.STATELESS
-
-
-class TestHFStatefulContracts(_HFContracts):
-    probe_mode = ProbeMode.STATEFUL
-
-
-@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("verb", VERBS)
 def test_two_step_hf_source_to_learner_interop(
     learner_factory: Callable[..., LearnerHarness],
     tiny_gpt2: Path,
-    mode: ProbeMode,
+    verb: str,
 ) -> None:
     from litl.sources.hf import HFSource, HFSourceConfig
 
@@ -1081,7 +1237,7 @@ def test_two_step_hf_source_to_learner_interop(
             max_new_tokens=4,
         )
     )
-    harness = learner_factory(mode)
+    harness = learner_factory()
     ids: set[str] = set()
     for step in range(2):
         generated = source.generate(
@@ -1092,7 +1248,9 @@ def test_two_step_hf_source_to_learner_interop(
         assert not ids.intersection(ex.id for ex in generated.examples)
         ids.update(ex.id for ex in generated.examples)
         before = deepcopy(generated.examples)
-        result = _probe(harness.learner, generated.examples, steps=1, seed=200 + step)
+        result = _probe(
+            harness.learner, generated.examples, verb=verb, steps=1, seed=200 + step
+        )
         evaluation = harness.learner.evaluate(generated.examples)
         assert result.learner_steps == 1
         assert all(
@@ -1197,14 +1355,15 @@ def test_fresh_process_is_lazy_with_registered_hf_learner(
                 registry.register(kind, "schema-only", SchemaOnly)
             for mode in ("stateless", "stateful"):
                 configured = recipe.model_copy(update={
-                    "learner": recipe.learner.model_copy(update={"params": {
-                        "model": "must-not-download/model", "mode": mode,
-                    }}),
+                    "loop": type(recipe.loop).model_validate({
+                        **recipe.loop.model_dump(), "probe_mode": mode,
+                    }),
                 })
                 validated = validate_recipe(configured, registry)
                 assert isinstance(validated.learner_params, hf.HFLearnerConfig)
                 resolved = validated.resolved_recipe().learner.params
-                assert resolved["mode"] == mode
+                assert "mode" not in resolved
+                assert validated.resolved_recipe().loop.probe_mode.value == mode
                 assert "inner_steps" in resolved and "lr" in resolved
         """)
     if action == "cli-help":

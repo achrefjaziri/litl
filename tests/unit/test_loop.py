@@ -16,7 +16,13 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from copy import deepcopy
-from dataclasses import FrozenInstanceError, asdict, dataclass, fields, is_dataclass
+from dataclasses import (
+    FrozenInstanceError,
+    asdict,
+    dataclass,
+    fields,
+    is_dataclass,
+)
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -563,7 +569,6 @@ class MockTrainableSource(MockSource):
 
 
 class MockLearner:
-    mode: ClassVar[ProbeMode] = ProbeMode.STATEFUL
     config_schema: ClassVar[type[BaseModel]] = MockConfig
 
     def __init__(self, trace: list[str], clock: FakeClock) -> None:
@@ -572,6 +577,14 @@ class MockLearner:
         self.flops: float | None = 30.0
         self.calls: list[dict[str, Any]] = []
         self.restores = 0
+        self.completed_steps = 0
+
+    def evaluate(self, examples: tuple[Example, ...]) -> Any:
+        interfaces = importlib.import_module("litl.core.interfaces")
+        result_type = getattr(interfaces, "EvalResult", None)
+        assert result_type is not None, "EvalResult must be a core record"
+        losses = tuple(float(self.weights[0]) for _ in examples)
+        return result_type(loss=losses[0], per_example_losses=losses, flops=0.0)
 
     def probe(
         self,
@@ -582,11 +595,56 @@ class MockLearner:
         steps: int,
         seed: int,
     ) -> ProbeArtifacts:
-        self.trace.append("probe")
+        _assert_driver_caller()
+        weights, control = self.weights.copy(), self.state_dict()
+        try:
+            return self._update(
+                examples,
+                eval_batches=eval_batches,
+                request=request,
+                steps=steps,
+                seed=seed,
+                verb="probe",
+            )
+        finally:
+            self.weights = weights
+            self.load_state_dict(control)
+
+    def train_step(
+        self,
+        examples: tuple[Example, ...],
+        *,
+        eval_batches: dict[str, tuple[Example, ...]],
+        request: ArtifactRequest,
+        steps: int,
+        seed: int,
+    ) -> ProbeArtifacts:
+        _assert_driver_caller()
+        return self._update(
+            examples,
+            eval_batches=eval_batches,
+            request=request,
+            steps=steps,
+            seed=seed,
+            verb="train_step",
+        )
+
+    def _update(
+        self,
+        examples: tuple[Example, ...],
+        *,
+        eval_batches: dict[str, tuple[Example, ...]],
+        request: ArtifactRequest,
+        steps: int,
+        seed: int,
+        verb: str,
+    ) -> ProbeArtifacts:
+        self.trace.append(verb)
         self.clock.advance(0.5)
         self.calls.append(
             deepcopy(
                 {
+                    "verb": verb,
                     "examples": examples,
                     "eval_batches": eval_batches,
                     "request": request,
@@ -598,6 +656,7 @@ class MockLearner:
         before = float(self.weights[0])
         increment = sum(float(item.payload["features"][0]) for item in examples) * 0.001
         self.weights += increment + _random_draw() * 0.01
+        self.completed_steps += steps
         return ProbeArtifacts(
             pre_eval_losses=dict.fromkeys(eval_batches, before),
             post_eval_losses=dict.fromkeys(eval_batches, float(self.weights[0])),
@@ -606,15 +665,23 @@ class MockLearner:
             learner_steps=steps,
         )
 
+    def state_dict(self) -> dict[str, Any]:
+        return {"completed_steps": self.completed_steps}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.completed_steps = state["completed_steps"]
+
     def snapshot(self, output_dir: Path) -> CheckpointRef:
         output_dir.mkdir(parents=True, exist_ok=True)
         np.save(output_dir / "learner_weights.npy", self.weights, allow_pickle=False)
+        (output_dir / "control.json").write_text(json.dumps(self.state_dict()))
         return CheckpointRef(output_dir)
 
     def restore(self, checkpoint: CheckpointRef) -> None:
         self.weights = np.load(
             checkpoint.path / "learner_weights.npy", allow_pickle=False
         )
+        self.load_state_dict(json.loads((checkpoint.path / "control.json").read_text()))
         self.restores += 1
         _random_draw()
 
@@ -821,6 +888,12 @@ def _store_contents(store: ExampleStore) -> str:
     return dumps_plain([asdict(item) for item in examples], canonical=True)
 
 
+def _set_probe_mode(harness: Harness, mode: ProbeMode) -> None:
+    data = harness.driver.recipe.model_dump(mode="json")
+    data["loop"]["probe_mode"] = mode.value
+    harness.driver.recipe = RecipeConfig.model_validate(data)
+
+
 def _step_lines(root: Path) -> list[bytes]:
     return [
         line
@@ -842,7 +915,7 @@ def test_six_step_order_ownership_accounting_and_atomic_checkpoints(
         "get_by_ids",
         "generate",
         "put_batch",
-        "probe",
+        "train_step",
         "compute",
         "tell",
         "get_by_ids",
@@ -1017,14 +1090,14 @@ def test_loop_unknown_flops_are_null_or_loud_failure(
     assert len(harness.observer.ends) == 1
 
 
-@pytest.mark.parametrize("stage", ["ask", "probe", "compute", "tell", "on_step"])
+@pytest.mark.parametrize("stage", ["ask", "train_step", "compute", "tell", "on_step"])
 def test_on_run_end_finally_on_step_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
     harness = _harness(tmp_path)
     targets = {
         "ask": harness.optimizer,
-        "probe": harness.learner,
+        "train_step": harness.learner,
         "compute": harness.signal,
         "tell": harness.optimizer,
         "on_step": harness.observer,
@@ -1206,9 +1279,7 @@ def test_source_updates_invalidate_shared_cache_with_stateless_resume(
             self.generated.append(examples)
             return GenerationResult(examples, generated_tokens=8, flops=12.0)
 
-    class StatelessLearner(MockLearner):
-        mode: ClassVar[ProbeMode] = ProbeMode.STATELESS
-
+    class FixedArtifactsLearner(MockLearner):
         def probe(
             self,
             examples: tuple[Example, ...],
@@ -1225,8 +1296,9 @@ def test_source_updates_invalidate_shared_cache_with_stateless_resume(
             )
 
     def configure(harness: Harness, shared: Harness | None = None) -> None:
+        _set_probe_mode(harness, ProbeMode.STATELESS)
         harness.source = SnapshotOnlySource(harness.trace, harness.source.clock)
-        harness.learner = StatelessLearner(harness.trace, harness.learner.clock)
+        harness.learner = FixedArtifactsLearner(harness.trace, harness.learner.clock)
         harness.driver.source = harness.source
         harness.driver.learner = harness.learner
         if shared is not None:
@@ -1392,7 +1464,7 @@ def test_direct_driver_resolves_defaults_in_generation_and_probe_keys(
 
     monkeypatch.setattr(harness.driver.cache, "get_generation", miss_generation)
     monkeypatch.setattr(harness.driver.cache, "get_probe", miss_probe)
-    monkeypatch.setattr(harness.learner, "mode", ProbeMode.STATELESS)
+    _set_probe_mode(harness, ProbeMode.STATELESS)
     fingerprints = []
     for schema in (DefaultScaleConfig, ChangedScaleConfig):
         monkeypatch.setattr(type(harness.source), "config_schema", schema)
@@ -1598,7 +1670,7 @@ def test_probe_cache_only_shortcuts_deterministic_stateless_learners(
         return cached if is_deterministic else None
 
     monkeypatch.setattr(ContentAddressedCache, "get_probe", get_probe)
-    monkeypatch.setattr(MockLearner, "mode", mode)
+    _set_probe_mode(harness, mode)
     if not deterministic:
         monkeypatch.setattr(harness.learner, "is_deterministic", False, raising=False)
     harness.driver.run()
@@ -1608,7 +1680,12 @@ def test_probe_cache_only_shortcuts_deterministic_stateless_learners(
         assert harness.signal.results[0].value == -1.0
     else:
         assert len(harness.learner.calls) == 1
+        assert harness.learner.calls[0]["verb"] == (
+            "train_step" if mode is ProbeMode.STATEFUL else "probe"
+        )
         assert harness.signal.results[0].value != -1.0
+    if mode is ProbeMode.STATEFUL:
+        assert lookups == [], "Stateful execution must never consult probe artifacts"
 
 
 def test_stateful_trajectory_chains_every_step_and_is_checkpointed(
@@ -1725,3 +1802,145 @@ assert not any(name == 'torch' or name.startswith('torch.') for name in sys.modu
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("mode", list(ProbeMode))
+def test_explicit_verbs_route_repeated_inputs_and_persistent_probe_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: ProbeMode,
+) -> None:
+    harness = _harness(tmp_path, update=False, trainable=False)
+    _set_probe_mode(harness, mode)
+    assert not hasattr(harness.learner, "mode")
+    batch = (Example("routing", {"features": [0.25, 0.5]}, Provenance("mock", 17)),)
+    request = harness.signal.artifact_request()
+    before = harness.learner.weights.tobytes()
+    original_update = harness.learner._update
+    records = importlib.import_module("litl.core.interfaces")
+
+    def update_with_flops(*args: Any, **kwargs: Any) -> ProbeArtifacts:
+        result = records.ProbeArtifacts(
+            **(
+                asdict(original_update(*args, **kwargs))
+                | {
+                    "train_flops": 24.0,
+                    "eval_flops": 6.0,
+                }
+            )
+        )
+        assert isinstance(result, ProbeArtifacts)
+        return result
+
+    monkeypatch.setattr(harness.learner, "_update", update_with_flops)
+
+    if mode is ProbeMode.STATEFUL:
+
+        def forbidden(*args: Any, **kwargs: Any) -> Any:
+            pytest.fail("Stateful train_step must neither read nor write probe cache")
+
+        monkeypatch.setattr(ContentAddressedCache, "get_probe", forbidden)
+        monkeypatch.setattr(ContentAddressedCache, "put_probe", forbidden)
+        monkeypatch.setattr(harness.learner, "probe", forbidden)
+    else:
+
+        def forbidden_train(*args: Any, **kwargs: Any) -> Any:
+            pytest.fail("Stateless routing must only call probe")
+
+        monkeypatch.setattr(harness.learner, "train_step", forbidden_train)
+
+    first = harness.driver._probe(batch, {"fixed": batch}, 17, request)
+    after_first = harness.learner.weights.tobytes()
+    # Reopen the real disk cache, ensuring stateless reuse survives a new instance.
+    harness.driver.cache = ContentAddressedCache(harness.driver.cache.root_dir)
+    second = harness.driver._probe(batch, {"fixed": batch}, 17, request)
+    assert asdict(first)["train_flops"] == asdict(second)["train_flops"] == 24.0
+    assert asdict(first)["eval_flops"] == asdict(second)["eval_flops"] == 6.0
+    if mode is ProbeMode.STATEFUL:
+        assert [call["verb"] for call in harness.learner.calls] == ["train_step"] * 2
+        assert before != after_first != harness.learner.weights.tobytes()
+        assert harness.learner.completed_steps == 4
+        assert first != second
+        assert not list((tmp_path / "cache").glob("probe-*.json"))
+    else:
+        assert [call["verb"] for call in harness.learner.calls] == ["probe"]
+        assert before == after_first == harness.learner.weights.tobytes()
+        assert harness.learner.completed_steps == 0
+        assert first == second
+        assert list((tmp_path / "cache").glob("probe-*.json"))
+    assert harness.learner.calls[0] == {
+        "verb": "train_step" if mode is ProbeMode.STATEFUL else "probe",
+        "examples": batch,
+        "eval_batches": {"fixed": batch},
+        "request": request,
+        "steps": 2,
+        "seed": 17,
+    }
+
+
+@pytest.mark.parametrize("initial_mode", list(ProbeMode))
+def test_resume_mode_switch_rejected_at_preflight_without_side_effects(
+    tmp_path: Path,
+    initial_mode: ProbeMode,
+) -> None:
+    first = _harness(tmp_path, config=BudgetConfig(max_steps=1), checkpoint_every=1)
+    _set_probe_mode(first, initial_mode)
+    checkpoint = first.driver.run().last_checkpoint
+    assert checkpoint is not None
+    resumed = _harness(tmp_path, config=BudgetConfig(max_steps=2), checkpoint_every=1)
+    next_mode = (
+        ProbeMode.STATELESS
+        if initial_mode is ProbeMode.STATEFUL
+        else ProbeMode.STATEFUL
+    )
+    _set_probe_mode(resumed, next_mode)
+    before_files = _run_files(tmp_path)
+    before_weights = resumed.learner.weights.tobytes()
+    before_control = deepcopy(resumed.learner.state_dict())
+    before_budget = deepcopy(resumed.budget.state_dict())
+    before_rng = dumps_plain((random.getstate(), np.random.get_state()))
+    for operation in (resumed.driver.preflight_resume, resumed.driver._load_checkpoint):
+        with pytest.raises(RecipeValidationError, match="non-budget.*new run"):
+            operation(checkpoint)
+        assert _run_files(tmp_path) == before_files
+        assert resumed.learner.weights.tobytes() == before_weights
+        assert resumed.learner.state_dict() == before_control
+        assert resumed.budget.state_dict() == before_budget
+        assert dumps_plain((random.getstate(), np.random.get_state())) == before_rng
+        assert resumed.source.restores == resumed.learner.restores == 0
+        assert resumed.optimizer.restores == 0
+        assert resumed.observer.starts == resumed.observer.ends == []
+
+
+@pytest.mark.parametrize("mode", list(ProbeMode))
+def test_known_model_flops_do_not_mask_unknown_hook_total_under_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: ProbeMode,
+) -> None:
+    harness = _harness(
+        tmp_path,
+        update=False,
+        config=BudgetConfig(max_steps=1, max_total_flops=1000.0),
+    )
+    _set_probe_mode(harness, mode)
+    records = importlib.import_module("litl.core.interfaces")
+    result = records.ProbeArtifacts(
+        train_loss_curve=(2.0, 1.0),
+        train_flops=30.0,
+        eval_flops=12.0,
+        flops=None,
+        learner_steps=2,
+        hook_results={"trace": 1.0},
+    )
+    verb = "train_step" if mode is ProbeMode.STATEFUL else "probe"
+    monkeypatch.setattr(harness.learner, verb, lambda *args, **kwargs: result)
+    before = deepcopy(harness.budget.state_dict())
+    with pytest.raises(RecipeValidationError, match="[Uu]nknown|FLOPs"):
+        harness.driver.run()
+    after = harness.budget.state_dict()
+    # Generation consumed real time; rejected compute must leave counters intact.
+    assert {k: v for k, v in after.items() if k != "wall_clock_seconds"} == {
+        k: v for k, v in before.items() if k != "wall_clock_seconds"
+    }
+    assert harness.observer.events == []

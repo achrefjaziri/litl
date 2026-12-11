@@ -39,10 +39,10 @@ from litl.core.interfaces import (
     ArtifactRequest,
     Capability,
     CheckpointRef,
+    EvalResult,
     Example,
     HookSpec,
     ProbeArtifacts,
-    ProbeMode,
 )
 
 if TYPE_CHECKING:
@@ -78,14 +78,6 @@ __all__ = [
 
 
 @dataclass(frozen=True)
-class EvalResult:
-    """Token-weighted mean causal loss and estimated forward FLOPs."""
-
-    loss: float
-    flops: float
-
-
-@dataclass(frozen=True)
 class ProbeHookContext:
     """Ephemeral backend-local inputs for a read-only derivative callback.
 
@@ -116,8 +108,8 @@ class TorchProbeHook(Protocol):
 class HFLearnerConfig(BaseModel):
     """Frozen causal LM and AdamW settings, with CPU float32 defaults.
 
-    Explicit probe steps override inner_steps. A stateless probe restores its
-    initial state; stateful probes retain successful updates.
+    Explicit steps override inner_steps for both probe() and train_step().
+    The operation selects rollback or persistent training, not a model setting.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
@@ -125,7 +117,6 @@ class HFLearnerConfig(BaseModel):
     model: str = Field(min_length=1)
     dtype: Literal["float32", "float16", "bfloat16"] = "float32"
     device: str = "cpu"
-    mode: Literal["stateless", "stateful"] = "stateless"
     lr: float = Field(default=1e-4, gt=0)
     weight_decay: float = Field(default=0.0, ge=0)
     max_grad_norm: float = Field(default=1.0, gt=0)
@@ -141,29 +132,26 @@ class HFLearnerConfig(BaseModel):
 
 
 class HFLearner:
-    """Probe a causal LM through the Learner protocol with atomic state changes.
+    """Evaluate, probe, and train a causal LM through the Learner protocol.
 
     Args:
-        config: Validated model, mode, and optimizer configuration.
+        config: Validated model and optimizer configuration.
 
     Raises:
         ImportError: A backend is absent; install ``litl[torch]``.
         ValueError: Configuration or the loaded model cannot support probing.
         OSError: Model or tokenizer files cannot be loaded.
 
-    Use from_config() to select a concrete class with immutable mode metadata.
+    probe() always rolls back; train_step() retains updates without full backups.
     Capability contains source operations only, so learner capabilities are empty.
     """
 
-    mode: ClassVar[ProbeMode] = ProbeMode.STATELESS
     capabilities: ClassVar[frozenset[Capability]] = frozenset()
     config_schema: ClassVar[type[BaseModel]] = HFLearnerConfig
     is_deterministic: ClassVar[bool] = True
     cache_version: ClassVar[str] = "1"
 
     def __init__(self, config: HFLearnerConfig) -> None:
-        if config.mode != self.mode:
-            raise ValueError("Construct the configured mode with HFLearner.from_config")
         for dependency in ("torch", "transformers", "safetensors"):
             if importlib.util.find_spec(dependency) is None:
                 raise ImportError(
@@ -210,7 +198,7 @@ class HFLearner:
 
     @classmethod
     def from_config(cls, params: BaseModel) -> HFLearner:
-        """Load a learner with independent weights and mode-specific class metadata.
+        """Load an HFLearner with independent model weights and AdamW state.
 
         Args:
             params: HFLearnerConfig returned by recipe validation.
@@ -220,8 +208,7 @@ class HFLearner:
         """
         if not isinstance(params, HFLearnerConfig):
             raise TypeError("HFLearner.from_config requires HFLearnerConfig")
-        implementation = _StatefulHFLearner if params.mode == "stateful" else HFLearner
-        return implementation(params)
+        return HFLearner(params)
 
     def _new_optimizer(self) -> AdamW:
         from torch.optim import AdamW
@@ -305,9 +292,8 @@ class HFLearner:
     def _token_count(self, rows: tuple[list[int], ...]) -> int:
         return sum(self._valid_token(token) for row in rows for token in row)
 
-    def _loss(self, rows: tuple[list[int], ...]) -> Tensor:
+    def _batch_inputs(self, rows: tuple[list[int], ...]) -> tuple[Tensor, Tensor]:
         import torch
-        from torch.nn.functional import cross_entropy
 
         width = max(map(len, rows))
         ids = torch.full(
@@ -317,14 +303,21 @@ class HFLearner:
             device=self._device,
         )
         attention = torch.zeros_like(ids)
+        for index, row in enumerate(rows):
+            ids[index, : len(row)] = torch.tensor(row, device=self._device)
+            attention[index, : len(row)] = torch.tensor(
+                [self._valid_token(t) for t in row],
+                device=self._device,
+            )
+        return ids, attention
+
+    def _loss(self, rows: tuple[list[int], ...]) -> Tensor:
+        import torch
+        from torch.nn.functional import cross_entropy
+
+        ids, attention = self._batch_inputs(rows)
         logits = targets = valid = loss = None
         try:
-            for index, row in enumerate(rows):
-                ids[index, : len(row)] = torch.tensor(row, device=self._device)
-                attention[index, : len(row)] = torch.tensor(
-                    [self._valid_token(t) for t in row],
-                    device=self._device,
-                )
             logits = self._model(
                 input_ids=ids,
                 attention_mask=attention,
@@ -350,23 +343,47 @@ class HFLearner:
 
     def _evaluate_rows(self, rows: tuple[list[int], ...]) -> EvalResult:
         import torch
+        from torch.nn.functional import cross_entropy
 
         modes: tuple[tuple[Module, bool], ...] = tuple(
             (m, m.training) for m in self._model.modules()
         )
+        ids = attention = logits = valid = token_losses = counts = per_example = None
         loss = None
         try:
             self._model.eval()
             with torch.no_grad():
-                loss = self._loss(rows)
+                ids, attention = self._batch_inputs(rows)
+                logits = self._model(
+                    input_ids=ids,
+                    attention_mask=attention,
+                    use_cache=False,
+                ).logits
+                valid = attention[:, :-1].bool() & attention[:, 1:].bool()
+                token_losses = torch.zeros_like(ids[:, 1:], dtype=torch.float32)
+                token_losses[valid] = cross_entropy(
+                    logits[:, :-1][valid].float(),
+                    ids[:, 1:][valid],
+                    reduction="none",
+                )
+                counts = valid.sum(dim=1)
+                per_example = token_losses.sum(dim=1) / counts
+                loss = token_losses.sum() / counts.sum()
+                if not bool(torch.isfinite(loss)):
+                    raise ValueError(
+                        "Non-finite HFLearner loss; check model logits and tokens"
+                    )
                 return EvalResult(
-                    float(loss),
-                    estimate_forward_flops(self._num_params, self._token_count(rows)),
+                    loss=float(loss),
+                    per_example_losses=tuple(float(value) for value in per_example),
+                    flops=estimate_forward_flops(
+                        self._num_params, self._token_count(rows)
+                    ),
                 )
         finally:
             for module, training in modes:
                 module.training = training
-            del loss
+            del ids, attention, logits, valid, token_losses, counts, per_example, loss
 
     def evaluate(self, examples: tuple[Example, ...]) -> EvalResult:
         """Measure token-weighted causal loss without mutating training state or RNG.
@@ -484,7 +501,7 @@ class HFLearner:
         steps: int | None = None,
         seed: int,
     ) -> ProbeArtifacts:
-        """Train, measure requested losses, and execute isolated research hooks.
+        """Temporarily train and measure, restoring all learner state on every exit.
 
         Args:
             examples: Training batch, with stored tokens preferred over text.
@@ -504,6 +521,64 @@ class HFLearner:
             RuntimeError: A hook mutates gradients/weights or training is nonfinite.
             Exception: Hook errors propagate after cleanup and complete rollback.
         """
+        weights = {
+            name: t.detach().clone() for name, t in self._model.state_dict().items()
+        }
+        optimizer_state = deepcopy(self._optimizer.state_dict())
+        control = self.state_dict()
+        try:
+            return self._run_updates(
+                examples,
+                eval_batches=eval_batches,
+                request=request,
+                steps=steps,
+                seed=seed,
+            )
+        finally:
+            try:
+                self._model.load_state_dict(weights, strict=True)
+                self._optimizer.load_state_dict(optimizer_state)
+                self.load_state_dict(control)
+            finally:
+                del weights, optimizer_state, control
+
+    def train_step(
+        self,
+        examples: tuple[Example, ...],
+        *,
+        eval_batches: dict[str, tuple[Example, ...]],
+        request: ArtifactRequest,
+        steps: int | None = None,
+        seed: int,
+    ) -> ProbeArtifacts:
+        """Persist updates without cloning full model or AdamW state.
+
+        Arguments and measurements match :meth:`probe`. Gradients, module modes,
+        and global RNG are restored on every exit. Successful updates remain in
+        place if a later update or hook fails; use probe for transactional work.
+
+        Raises:
+            ValueError: Inputs, hook outputs, or losses violate the contract.
+            RuntimeError: A hook mutates gradients/weights or training is nonfinite.
+            Exception: Hook errors propagate after gradient and mode cleanup.
+        """
+        return self._run_updates(
+            examples,
+            eval_batches=eval_batches,
+            request=request,
+            steps=steps,
+            seed=seed,
+        )
+
+    def _run_updates(
+        self,
+        examples: tuple[Example, ...],
+        *,
+        eval_batches: dict[str, tuple[Example, ...]],
+        request: ArtifactRequest,
+        steps: int | None,
+        seed: int,
+    ) -> ProbeArtifacts:
         import torch
 
         updates = self._config.inner_steps if steps is None else steps
@@ -515,11 +590,6 @@ class HFLearner:
             raise ValueError("Probe hook names must be unique")
         rows = self._tokens(examples)
         evaluation = {name: self._tokens(batch) for name, batch in eval_batches.items()}
-        weights = {
-            name: t.detach().clone() for name, t in self._model.state_dict().items()
-        }
-        optimizer_state = deepcopy(self._optimizer.state_dict())
-        control = self.state_dict()
         gradients = tuple(
             (p.grad, None if p.grad is None else p.grad.detach().clone())
             for p in self._parameters
@@ -531,8 +601,7 @@ class HFLearner:
         post: dict[str, float] = {}
         curve: list[float] = []
         hook_results: dict[str, float] = {}
-        flops = 0.0
-        success = False
+        train_flops = eval_flops = 0.0
         loss = None
         try:
             with self._isolated_rng(seed):
@@ -540,7 +609,8 @@ class HFLearner:
                     for name, batch in evaluation.items():
                         result = self._evaluate_rows(batch)
                         pre[name] = result.loss
-                        flops += result.flops
+                        assert result.flops is not None
+                        eval_flops += result.flops
                 self._model.train()
                 for step in range(updates):
                     self._optimizer.zero_grad(set_to_none=True)
@@ -567,40 +637,36 @@ class HFLearner:
                             "HFLearner AdamW produced non-finite weights"
                         )
                     self._completed_steps += 1
-                    flops += estimate_train_flops(
+                    train_flops += estimate_train_flops(
                         self._num_params, self._token_count(rows)
                     )
                 if request.post_eval_losses:
                     for name, batch in evaluation.items():
                         result = self._evaluate_rows(batch)
                         post[name] = result.loss
-                        flops += result.flops
-                success = True
+                        assert result.flops is not None
+                        eval_flops += result.flops
                 return ProbeArtifacts(
                     pre_eval_losses=pre,
                     post_eval_losses=post,
                     train_loss_curve=tuple(curve),
                     hook_results=hook_results,
-                    flops=None if request.hooks else flops,
+                    flops=None if request.hooks else train_flops + eval_flops,
                     learner_steps=updates,
+                    train_flops=train_flops,
+                    eval_flops=eval_flops,
                 )
         finally:
-            try:
-                if not success or self.mode is ProbeMode.STATELESS:
-                    self._model.load_state_dict(weights, strict=True)
-                    self._optimizer.load_state_dict(optimizer_state)
-                    self.load_state_dict(control)
-            finally:
-                with torch.no_grad():
-                    for parameter, (original, value) in zip(
-                        self._parameters, gradients, strict=True
-                    ):
-                        if original is not None and value is not None:
-                            original.copy_(value)
-                        parameter.grad = original
-                for module, training in modes:
-                    module.training = training
-                del loss, gradients, weights, optimizer_state
+            with torch.no_grad():
+                for parameter, (original, value) in zip(
+                    self._parameters, gradients, strict=True
+                ):
+                    if original is not None and value is not None:
+                        original.copy_(value)
+                    parameter.grad = original
+            for module, training in modes:
+                module.training = training
+            del loss, gradients
 
     def state_dict(self) -> dict[str, Any]:
         """Return plain control state; model weights and AdamW belong in snapshots."""
@@ -766,9 +832,3 @@ class HFLearner:
         finally:
             weights.clear()
             del optimizer_state, optimizer
-
-
-class _StatefulHFLearner(HFLearner):
-    """Concrete stateful mode without mutating another learner's class metadata."""
-
-    mode: ClassVar[ProbeMode] = ProbeMode.STATEFUL
