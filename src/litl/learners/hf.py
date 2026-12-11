@@ -16,7 +16,7 @@ import random
 import shutil
 import tempfile
 import traceback
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -46,11 +46,15 @@ from litl.core.interfaces import (
 )
 
 if TYPE_CHECKING:
-    from torch import Generator, Tensor
-    from torch.nn import Module
-    from torch.optim import AdamW
+    # Optional Torch types are absent in core-only installs. The unused-ignore
+    # allowance applies only to these imports when the extra supplies its types.
+    from torch import Generator, Tensor  # type: ignore[import-not-found, unused-ignore]
+    from torch.nn import Module  # type: ignore[import-not-found, unused-ignore]
+    from torch.optim import AdamW  # type: ignore[import-not-found, unused-ignore]
 
-    class _ProbeLoss(Tensor):
+    # The optional third-party base is Any only without Torch. With Torch,
+    # preserve the complete Tensor API and allow this suppression to be unused.
+    class _ProbeLoss(Tensor):  # type: ignore[misc, unused-ignore]
         # Torch's Tensor.backward lacks annotations. Refine only that third-party
         # signature so strict hook clients can type-check misuse/rejection tests.
         # At runtime the loss remains an ordinary Tensor, never a subclass.
@@ -167,10 +171,9 @@ class HFLearner:
         if self._device.type == "cuda" and not torch.cuda.is_available():
             raise ValueError("CUDA was requested but is unavailable; use device='cpu'")
         with self._isolated_rng():
-            # Transformers' tokenizer factory is an unannotated third-party API.
-            self._tokenizer: Any = AutoTokenizer.from_pretrained(  # type: ignore[no-untyped-call]
-                config.model
-            )
+            # Type Transformers' unannotated factory at its call boundary.
+            load_tokenizer = cast(Callable[[str], Any], AutoTokenizer.from_pretrained)
+            self._tokenizer: Any = load_tokenizer(config.model)
             # Keep Transformers' untyped output boundary private to this adapter.
             self._model: Any = AutoModelForCausalLM.from_pretrained(
                 config.model, dtype=getattr(torch, config.dtype)
@@ -313,7 +316,10 @@ class HFLearner:
 
     def _loss(self, rows: tuple[list[int], ...]) -> Tensor:
         import torch
-        from torch.nn.functional import cross_entropy
+
+        # Optional Torch submodule: allow missing types in core-only installs
+        # and an unused suppression when the extra is installed.
+        from torch.nn.functional import cross_entropy  # type: ignore[import-not-found, unused-ignore]
 
         ids, attention = self._batch_inputs(rows)
         logits = targets = valid = loss = None
@@ -431,7 +437,10 @@ class HFLearner:
         seed: int,
     ) -> float:
         import torch
-        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        # Optional Torch submodule: allow missing types in core-only installs
+        # and an unused suppression when the extra is installed.
+        from torch.nn.attention import SDPBackend, sdpa_kernel  # type: ignore[import-not-found, unused-ignore]
 
         from litl.core.store import dumps_plain, loads_plain
 
@@ -705,7 +714,10 @@ class HFLearner:
             OSError: Serialization/publication fails; staging files are removed.
         """
         import torch
-        from safetensors.torch import save_file
+
+        # Optional backend import: allow absence in core-only type checking and
+        # an unused suppression when the extra provides safetensors types.
+        from safetensors.torch import save_file  # type: ignore[import-not-found, unused-ignore]
 
         output_dir.mkdir(parents=True, exist_ok=True)
         destination = output_dir / "hf"

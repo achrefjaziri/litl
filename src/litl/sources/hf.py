@@ -14,6 +14,7 @@ import math
 import os
 import shutil
 import tempfile
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -34,8 +35,10 @@ from litl.core.interfaces import (
 )
 
 if TYPE_CHECKING:
-    from torch import Tensor
-    from torch.optim import AdamW
+    # Optional Torch types are absent in core-only installs. The unused-ignore
+    # allowance applies only to these imports when the extra supplies its types.
+    from torch import Tensor  # type: ignore[import-not-found, unused-ignore]
+    from torch.optim import AdamW  # type: ignore[import-not-found, unused-ignore]
 
 __all__ = ["HFSource", "HFSourceConfig"]
 
@@ -124,10 +127,9 @@ class HFSource:
             raise ValueError("CUDA was requested but is unavailable; use device='cpu'")
         # Transformers is an untyped third-party boundary. All public records
         # below are independently validated plain/Pydantic values.
-        # Transformers does not annotate AutoTokenizer.from_pretrained.
-        self._tokenizer: Any = AutoTokenizer.from_pretrained(  # type: ignore[no-untyped-call]
-            config.model
-        )
+        # Type the unannotated third-party factory at its call boundary.
+        load_tokenizer = cast(Callable[[str], Any], AutoTokenizer.from_pretrained)
+        self._tokenizer: Any = load_tokenizer(config.model)
         self._model: Any = AutoModelForCausalLM.from_pretrained(
             config.model, dtype=getattr(torch, config.dtype)
         )
@@ -226,7 +228,7 @@ class HFSource:
             )
         inputs = torch.tensor([prompt_ids], dtype=torch.long, device=self._device)
         # Transformers' GenerationConfig constructor is unannotated.
-        generation = GenerationConfig(  # type: ignore[no-untyped-call]
+        generation = cast(Callable[..., Any], GenerationConfig)(
             do_sample=True,
             temperature=sampling.temperature,
             top_p=sampling.top_p,
@@ -487,7 +489,10 @@ class HFSource:
             OSError: Serialization or publication fails; temporary files are removed.
         """
         import torch
-        from safetensors.torch import save_file
+
+        # Optional backend import: allow absence in core-only type checking and
+        # an unused suppression when the extra provides safetensors types.
+        from safetensors.torch import save_file  # type: ignore[import-not-found, unused-ignore]
 
         output_dir.mkdir(parents=True, exist_ok=True)
         destination = output_dir / "hf"

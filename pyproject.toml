@@ -23,6 +23,9 @@ hf = "litl.sources.hf:HFSource"
 [project.entry-points."litl.learners"]
 hf = "litl.learners.hf:HFLearner"
 
+[project.entry-points."litl.optimizers"]
+reinforce = "litl.optimizers.reinforce:ReinforceOptimizer"
+
 [project.optional-dependencies]
 torch = [
     "torch>=2.6,<3",
