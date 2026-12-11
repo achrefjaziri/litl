@@ -176,7 +176,8 @@ def main(
             resolves the default registry after argument parsing.
 
     Returns:
-        0 on success; 1 after printing LitlError or FileNotFoundError to stderr.
+        0 on success; 1 after printing LitlError or FileNotFoundError on one
+        stderr line.
         Unexpected exceptions are not caught.
 
     Raises:
@@ -209,7 +210,8 @@ def main(
     try:
         return _search(args, registry)
     except (LitlError, FileNotFoundError) as exc:
-        print(f"litl: {exc}", file=sys.stderr)
+        message = " ".join(str(exc).splitlines())
+        print(f"litl: {message}", file=sys.stderr)
         return 1
 
 

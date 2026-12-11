@@ -13,6 +13,7 @@ import math
 import os
 import random
 import shutil
+import socket
 import subprocess
 import sys
 import textwrap
@@ -31,6 +32,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from litl.core.budget import estimate_forward_flops, estimate_train_flops
+from litl.core.errors import LitlError
 from litl.core.interfaces import (
     ArtifactRequest,
     Capability,
@@ -538,6 +540,47 @@ def test_hf_entrypoint_is_declared_and_discoverable(hf_module: ModuleType) -> No
     assert PluginRegistry().get(SlotKind.LEARNER, "hf") is hf_module.HFLearner
 
 
+@pytest.mark.torch
+@pytest.mark.parametrize("factory", ["constructor", "from_config"])
+def test_missing_local_model_path_is_actionable_domain_error(
+    hf_module: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    factory: str,
+) -> None:
+    missing = tmp_path / "not-created"
+    assert missing.is_absolute() and not missing.exists()
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+
+    def deny_network(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Missing local model paths must fail without network access")
+
+    monkeypatch.setattr(socket.socket, "connect", deny_network)
+    monkeypatch.setattr(socket, "create_connection", deny_network)
+    config = hf_module.HFLearnerConfig(
+        model=str(missing), device="cpu", dtype="float32"
+    )
+    create = (
+        hf_module.HFLearner
+        if factory == "constructor"
+        else hf_module.HFLearner.from_config
+    )
+    with pytest.raises(LitlError) as caught:
+        create(config)
+
+    diagnostic = str(caught.value)
+    assert str(missing) in diagnostic
+    explanation = diagnostic.replace(str(missing), "").lower()
+    assert "local" in explanation and "model" in explanation
+    assert any(
+        phrase in explanation for phrase in ("does not exist", "not found", "missing")
+    )
+    assert "repo id" not in diagnostic.lower()
+    assert "repo_id" not in diagnostic.lower()
+
+
+@pytest.mark.torch
 def test_from_config_returns_direct_hflearner_without_mode_subclass(
     learner_factory: Callable[..., LearnerHarness],
     hf_module: ModuleType,
@@ -561,6 +604,7 @@ def test_from_config_returns_direct_hflearner_without_mode_subclass(
     assert left.model is not right.model
 
 
+@pytest.mark.torch
 def test_exported_hook_interface_is_typed(hf_module: ModuleType) -> None:
     protocol, context = hf_module.TorchProbeHook, hf_module.ProbeHookContext
     hints = get_type_hints(protocol.__call__)
@@ -571,6 +615,7 @@ def test_exported_hook_interface_is_typed(hf_module: ModuleType) -> None:
     assert all(fields[name] is not Any for name in ("loss", "parameters", "generator"))
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize("padded", [False, True])
 def test_evaluate_and_train_step_use_exact_token_sum_and_per_example_loss(
     learner_factory: Callable[..., LearnerHarness],
@@ -616,6 +661,7 @@ def test_evaluate_and_train_step_use_exact_token_sum_and_per_example_loss(
     assert batch == original
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize("padded", [False, True])
 @pytest.mark.parametrize("verb", VERBS)
 @pytest.mark.parametrize("with_hooks", [False, True])
@@ -677,6 +723,7 @@ def test_flops_count_nonpadding_input_tokens(
     assert result.learner_steps == len(result.train_loss_curve) == 3
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize("verb", VERBS)
 def test_stored_tokens_override_changed_display_text(
     learner_factory: Callable[..., LearnerHarness],
@@ -706,6 +753,7 @@ def test_stored_tokens_override_changed_display_text(
     assert right.last_step_gradients == left.last_step_gradients
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize("verb", VERBS)
 def test_plain_text_without_token_ids_matches_equivalent_stored_tokens(
     learner_factory: Callable[..., LearnerHarness],
@@ -723,6 +771,7 @@ def test_plain_text_without_token_ids_matches_equivalent_stored_tokens(
     assert left.state() == right.state()
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize("training", [True, False])
 def test_evaluate_preserves_weights_adamw_gradients_mode_and_all_rngs(
     learner_factory: Callable[..., LearnerHarness],
@@ -746,6 +795,7 @@ def test_evaluate_preserves_weights_adamw_gradients_mode_and_all_rngs(
     assert _rng() == rng
 
 
+@pytest.mark.torch
 def test_probes_repeat_and_restore_weights_adamw_and_control(
     learner_factory: Callable[..., LearnerHarness],
 ) -> None:
@@ -765,6 +815,7 @@ def test_probes_repeat_and_restore_weights_adamw_and_control(
     assert _rng() == rng
 
 
+@pytest.mark.torch
 def test_probe_rolls_back_a_late_optimizer_exception(
     learner_factory: Callable[..., LearnerHarness],
     monkeypatch: pytest.MonkeyPatch,
@@ -793,6 +844,7 @@ def test_probe_rolls_back_a_late_optimizer_exception(
     assert _handles(harness.model) == 0
 
 
+@pytest.mark.torch
 def test_train_steps_advance_weights_adamw_and_completed_steps(
     learner_factory: Callable[..., LearnerHarness],
 ) -> None:
@@ -822,6 +874,7 @@ def test_train_steps_advance_weights_adamw_and_completed_steps(
     assert tuple(id(p) for p in model.parameters()) == parameter_ids
 
 
+@pytest.mark.torch
 def test_train_step_avoids_full_weight_and_adamw_backups_used_by_probe(
     learner_factory: Callable[..., LearnerHarness],
     hf_module: ModuleType,
@@ -868,6 +921,7 @@ def test_train_step_avoids_full_weight_and_adamw_backups_used_by_probe(
         assert not optimizer_copies, "train_step deep-copied the AdamW state"
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize("verb", VERBS)
 def test_three_updates_run_hook_factory_and_callback_once_before_final_update(
     learner_factory: Callable[..., LearnerHarness],
@@ -902,6 +956,7 @@ def test_three_updates_run_hook_factory_and_callback_once_before_final_update(
     )
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize("verb", VERBS)
 def test_control_state_roundtrips_without_owning_backend_tensors(
     learner_factory: Callable[..., LearnerHarness],
@@ -925,6 +980,7 @@ def test_control_state_roundtrips_without_owning_backend_tensors(
         )
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize("verb", VERBS)
 def test_snapshot_restores_exact_branch_including_nonempty_adamw_state(
     learner_factory: Callable[..., LearnerHarness],
@@ -950,6 +1006,7 @@ def test_snapshot_restores_exact_branch_including_nonempty_adamw_state(
     assert harness.step_states[-1] == step_state
 
 
+@pytest.mark.torch
 def test_snapshot_uses_safetensors_and_safe_cpu_adamw_serialization(
     learner_factory: Callable[..., LearnerHarness],
     tmp_path: Path,
@@ -996,6 +1053,7 @@ def test_snapshot_uses_safetensors_and_safe_cpu_adamw_serialization(
     assert loaded_optimizer == saved_optimizer
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize("verb", VERBS)
 def test_second_order_hook_preserves_backward_step_gradients_weights_losses_and_rng(
     learner_factory: Callable[..., LearnerHarness],
@@ -1063,6 +1121,7 @@ def _live_tensors() -> tuple[int, int]:
     return len(tensors), sum(t.grad_fn is not None for t in tensors)
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize("verb", VERBS)
 def test_twenty_second_order_calls_release_every_graph_and_probe_tensor(
     learner_factory: Callable[..., LearnerHarness],
@@ -1093,6 +1152,7 @@ def test_twenty_second_order_calls_release_every_graph_and_probe_tensor(
     )
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize("verb", VERBS)
 @pytest.mark.parametrize("kind", ["backward", "parameter", "tensor", "exception"])
 def test_rogue_hooks_fail_loudly_and_leave_learner_uncorrupted(
@@ -1142,6 +1202,7 @@ def test_rogue_hooks_fail_loudly_and_leave_learner_uncorrupted(
         )
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize(
     "payload",
     [
@@ -1175,6 +1236,7 @@ def test_invalid_examples_fail_before_mutation(
         assert harness.state() == before and _rng() == rng
 
 
+@pytest.mark.torch
 def test_clipping_is_applied_to_actual_step_gradients(
     learner_factory: Callable[..., LearnerHarness],
 ) -> None:
@@ -1183,6 +1245,7 @@ def test_clipping_is_applied_to_actual_step_gradients(
     assert 0 < harness.step_grad_norm <= 0.02 + 1e-6
 
 
+@pytest.mark.torch
 class TestHFContracts(LearnerContractTests):
     @pytest.fixture(autouse=True)
     def setup_factory(self, learner_factory: Callable[..., LearnerHarness]) -> None:
@@ -1221,6 +1284,7 @@ class TestHFContracts(LearnerContractTests):
         return _backend("torch").get_rng_state().numpy().copy()
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize("verb", VERBS)
 def test_two_step_hf_source_to_learner_interop(
     learner_factory: Callable[..., LearnerHarness],

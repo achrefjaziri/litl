@@ -34,6 +34,17 @@ A declarative YAML **Recipe** composes six primary slots (`Source`, `Learner`, `
 
 `SignalResult.diagnostics` accepts `dict[str, float | list[float]]` so external plugins can persist 1D spectra or layer norms automatically.
 
+REINFORCE directive metadata records the pre-update EMA `baseline`, `advantage`,
+and post-append capped `buffer_size` as Python floats. The driver owns forwarding
+finite float metadata into `StepEvent.optimizer_metrics`; absent directives or
+metadata without float metrics produce `{}`. Non-float values pass through to
+`WeightUpdate` unchanged; non-finite floats or float values with non-string keys
+raise `ValueError` before the source update. Epiplexity diagnostics include an
+independent `train_loss_curve` list for auditing unit-spaced trapezoidal AUC.
+Optional `eval_keys` selects matching named evaluation losses for reward; `None`
+retains the sum over all keys. Keys must be nonempty, unique, and nonblank, and
+pre/post key sets must still match. Missing selected keys contribute zero.
+
 Persisted examples, control state, and hook results must round-trip through
 `dumps_plain`/`loads_plain`: convert Pydantic models to plain containers, avoid
 object-containing NumPy dtypes (arrays and scalars), and define persisted enums
@@ -54,6 +65,15 @@ CLI import, help, and argument-error handling use only the standard library.
 Core interfaces, Pydantic, and the default plugin registry load only after
 successful argument parsing selects search; an explicitly supplied registry
 retains the same search behavior.
+
+HF construction keeps backend imports lazy and reports missing local model paths
+or expected load failures as slot-specific `RecipeValidationError`s. The CLI
+prints expected domain errors on one stderr line and creates run output only
+after slot construction; unexpected implementation errors continue to propagate.
+`make check` and core CI select `pytest -m "not torch"`; `make check-torch` and
+the optional Torch CI job run the full suite. Both targets retain Ruff and strict
+mypy over all source and tests; backend-free validation and README tests remain
+in the core selection.
 
 The driver alone resolves store IDs, generates examples, and updates source
 weights. Steps are zero-based; intervals and checkpoint names count completed

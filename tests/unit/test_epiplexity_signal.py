@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import subprocess
 import sys
 import textwrap
@@ -55,6 +56,85 @@ def test_first_empty_replay_and_single_training_loss_are_known_zero() -> None:
     assert result.components == {"loss_reduction": 0.0, "train_loss_auc": 0.0}
 
 
+@pytest.mark.parametrize("curve", [(4.0, 2.0, 1.0), (2.0,), (0.0, -0.0, 1.0)])
+def test_training_curve_diagnostic_is_exact_finite_and_detached(
+    curve: tuple[float, ...],
+) -> None:
+    artifacts = _artifacts(train_loss_curve=curve, learner_steps=len(curve))
+    signal = _signal()
+    result = signal.compute(artifacts, CONTEXT)
+    diagnostic = result.diagnostics["train_loss_curve"]
+    assert type(diagnostic) is list
+    assert all(type(value) is float and math.isfinite(value) for value in diagnostic)
+    assert [value.hex() for value in diagnostic] == [value.hex() for value in curve]
+    diagnostic[0] = -100.0
+    assert artifacts.train_loss_curve == curve
+    repeated = signal.compute(artifacts, CONTEXT).diagnostics["train_loss_curve"]
+    assert isinstance(repeated, list)
+    assert repeated is not diagnostic
+    assert [value.hex() for value in repeated] == [value.hex() for value in curve]
+
+
+def test_explicit_none_evaluation_keys_preserve_all_key_sum() -> None:
+    config = EpiplexitySignalConfig.model_validate({"eval_keys": None})
+    signal = EpiplexitySignal.from_config(config)
+    assert signal.compute(_artifacts(), CONTEXT).value == 1.5
+
+
+@pytest.mark.parametrize(
+    "eval_keys,expected",
+    [(("buffer",), 2.0), (("held_out",), -0.5), (("held_out", "buffer"), 1.5)],
+)
+def test_configured_evaluation_keys_sum_only_selected_losses(
+    eval_keys: tuple[str, ...], expected: float
+) -> None:
+    config = EpiplexitySignalConfig.model_validate({"eval_keys": eval_keys})
+    assert config.model_dump()["eval_keys"] == eval_keys
+    result = EpiplexitySignal.from_config(config).compute(_artifacts(), CONTEXT)
+    assert result.value == result.components["loss_reduction"] == expected
+    assert result.components["train_loss_auc"] == 4.5
+
+
+def test_buffer_scope_ignores_validation_loss_changes() -> None:
+    signal = EpiplexitySignal.from_config(
+        EpiplexitySignalConfig.model_validate({"eval_keys": ("buffer",)})
+    )
+    for before, after in ((1000.0, -1000.0), (-1000.0, 1000.0)):
+        artifacts = _artifacts(
+            pre_eval_losses={"buffer": 3.0, "val": before},
+            post_eval_losses={"buffer": 1.0, "val": after},
+        )
+        result = signal.compute(artifacts, CONTEXT)
+        assert result.value == 2.0
+        assert result.components == {"loss_reduction": 2.0, "train_loss_auc": 4.5}
+
+
+@pytest.mark.parametrize("pre,post", [({}, {}), ({"val": 3.0}, {"val": 1.0})])
+def test_missing_buffer_scope_has_zero_reward_at_step_zero(
+    pre: dict[str, float], post: dict[str, float]
+) -> None:
+    signal = EpiplexitySignal.from_config(
+        EpiplexitySignalConfig.model_validate({"eval_keys": ("buffer",)})
+    )
+    result = signal.compute(
+        _artifacts(pre_eval_losses=pre, post_eval_losses=post), CONTEXT
+    )
+    assert result.value == 0.0
+    assert result.components == {"loss_reduction": 0.0, "train_loss_auc": 4.5}
+
+
+@pytest.mark.parametrize(
+    "eval_keys", [(), ("",), ("   ",), ("buffer", "buffer"), ("buffer", "\t")]
+)
+def test_schema_rejects_empty_blank_or_duplicate_evaluation_keys(
+    eval_keys: tuple[str, ...],
+) -> None:
+    # A missing eval_keys field must not masquerade as tuple validation.
+    EpiplexitySignalConfig.model_validate({"eval_keys": ("buffer",)})
+    with pytest.raises(ValidationError, match="eval_keys"):
+        EpiplexitySignalConfig.model_validate({"eval_keys": eval_keys})
+
+
 def test_worsening_evaluation_loss_produces_negative_reward() -> None:
     result = _signal().compute(
         _artifacts(pre_eval_losses={"buffer": 1.0}, post_eval_losses={"buffer": 3.0}),
@@ -70,8 +150,9 @@ def test_schema_and_artifact_request() -> None:
     assert signal.artifact_request() == ArtifactRequest(
         pre_eval_losses=True, post_eval_losses=True, train_loss_curve=True
     )
-    assert EpiplexitySignalConfig.model_fields == {}
-    config = EpiplexitySignalConfig()
+    assert set(EpiplexitySignalConfig.model_fields) == {"eval_keys"}
+    config = EpiplexitySignalConfig.model_validate({})
+    assert config.model_dump() == {"eval_keys": None}
     with pytest.raises(ValidationError, match="extra_forbidden"):
         EpiplexitySignalConfig.model_validate({"reward_scale": 1.0})
     with pytest.raises(ValidationError, match="frozen_instance"):

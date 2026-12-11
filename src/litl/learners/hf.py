@@ -35,6 +35,7 @@ from typing import (
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from litl.core.budget import estimate_forward_flops, estimate_train_flops
+from litl.core.errors import RecipeValidationError
 from litl.core.interfaces import (
     ArtifactRequest,
     Capability,
@@ -144,7 +145,7 @@ class HFLearner:
     Raises:
         ImportError: A backend is absent; install ``litl[torch]``.
         ValueError: Configuration or the loaded model cannot support probing.
-        OSError: Model or tokenizer files cannot be loaded.
+        RecipeValidationError: The model path or model/tokenizer files are invalid.
 
     probe() always rolls back; train_step() retains updates without full backups.
     Capability contains source operations only, so learner capabilities are empty.
@@ -162,8 +163,20 @@ class HFLearner:
                     f"HFLearner requires {dependency}; install litl[torch]"
                 )
         import torch
+
+        # This optional dependency is absent in core-only installs; allow the
+        # missing import and an unused suppression when the extra is present.
+        from safetensors import SafetensorError  # type: ignore[import-not-found, unused-ignore]
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
+        model_path = Path(config.model)
+        if (
+            model_path.is_absolute() or config.model.startswith(("./", "../"))
+        ) and not model_path.exists():
+            raise RecipeValidationError(
+                f"HFLearner local model path {config.model!r} does not exist; "
+                "prepare the model first or provide an existing model directory"
+            )
         self._config = config
         self._device = torch.device(config.device)
         if self._device.type not in ("cpu", "cuda"):
@@ -173,11 +186,17 @@ class HFLearner:
         with self._isolated_rng():
             # Type Transformers' unannotated factory at its call boundary.
             load_tokenizer = cast(Callable[[str], Any], AutoTokenizer.from_pretrained)
-            self._tokenizer: Any = load_tokenizer(config.model)
-            # Keep Transformers' untyped output boundary private to this adapter.
-            self._model: Any = AutoModelForCausalLM.from_pretrained(
-                config.model, dtype=getattr(torch, config.dtype)
-            )
+            try:
+                self._tokenizer: Any = load_tokenizer(config.model)
+                # Keep Transformers' untyped output boundary private to this adapter.
+                self._model: Any = AutoModelForCausalLM.from_pretrained(
+                    config.model, dtype=getattr(torch, config.dtype)
+                )
+            except (OSError, ValueError, SafetensorError) as exc:
+                raise RecipeValidationError(
+                    f"HFLearner could not load model {config.model!r}; check local "
+                    f"tokenizer/config/weights or Hugging Face ID and access: {exc}"
+                ) from exc
             cast(torch.nn.Module, self._model).to(self._device)
         self._pad_id: int | None = self._tokenizer.pad_token_id
         eos = self._model.config.eos_token_id

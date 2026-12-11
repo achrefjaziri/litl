@@ -20,12 +20,6 @@ jobs:
           python-version: "3.11"
       - uses: astral-sh/setup-uv@v5
       - name: Install core dependencies and check
-        env:
-          PYTEST_ADDOPTS: >-
-            --ignore=tests/unit/test_hf_source.py
-            --ignore=tests/unit/test_hf_learner.py
-            --deselect=tests/smoke/test_cpu_smoke.py::test_cpu_smoke_writes_artifacts_and_resumes_bit_exactly
-            --deselect=tests/smoke/test_cpu_smoke.py::test_cpu_smoke_frozengen_preserves_generator_weights
         run: |
           uv sync --all-groups
           uv run python -c "import importlib.util; assert importlib.util.find_spec('torch') is None"
@@ -41,4 +35,4 @@ jobs:
           python-version: "3.11"
       - uses: astral-sh/setup-uv@v5
       - name: Install PyTorch dependencies and check the full suite
-        run: uv sync --all-groups --extra torch && make check
+        run: uv sync --all-groups --extra torch && make check-torch

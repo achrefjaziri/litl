@@ -243,6 +243,87 @@ def test_hand_computed_ema_uses_old_baseline_including_first_step() -> None:
         assert (spec, signal) == before
 
 
+def test_directive_metadata_records_exact_baseline_advantage_and_buffer_size() -> None:
+    optimizer = _optimizer()
+    # reward, old baseline, advantage, updated baseline, retained buffer size.
+    reference = [
+        (0.0, 0.0, 0.0, 0.0, 2.0),
+        (4.0, 0.0, 4.0, 2.0, 3.0),
+        (2.0, 2.0, 0.0, 2.0, 3.0),
+        (-2.0, 2.0, -4.0, 0.0, 3.0),
+    ]
+    buffer_ids: list[str] = []
+    for step, (reward, baseline, advantage, updated, size) in enumerate(reference):
+        ids = (f"{step}-a", f"{step}-b")
+        directive = _tell(optimizer, step, reward, ids)
+        assert directive is not None
+        assert directive.metadata == {
+            "baseline": baseline,
+            "advantage": advantage,
+            "buffer_size": size,
+        }
+        assert all(
+            type(value) is float and math.isfinite(value)
+            for value in directive.metadata.values()
+        )
+        assert directive.example_ids == ids
+        assert directive.advantages == (advantage,) * len(ids)
+        buffer_ids = (buffer_ids + list(ids))[-3:]
+        assert optimizer.state_dict() == {
+            "version": 1,
+            "baseline": updated,
+            "buffer_ids": buffer_ids,
+        }
+
+
+def test_directive_metadata_is_detached_from_later_tells_and_optimizer_state() -> None:
+    optimizer = _optimizer()
+    first = _tell(optimizer, 0, 4.0, ("a", "b"))
+    assert first is not None
+    original_metadata = deepcopy(first.metadata)
+    assert original_metadata == {
+        "baseline": 0.0,
+        "advantage": 4.0,
+        "buffer_size": 2.0,
+    }
+    restored = _optimizer()
+    restored.load_state_dict(deepcopy(optimizer.state_dict()))
+
+    second = _tell(optimizer, 1, 2.0, ("c", "d"))
+    assert second is not None
+    assert first.metadata == original_metadata
+    assert first.metadata is not second.metadata
+    assert second == _tell(restored, 1, 2.0, ("c", "d"))
+    state = deepcopy(optimizer.state_dict())
+    first.metadata["baseline"] = 999.0
+    second.metadata["buffer_size"] = -1.0
+    assert optimizer.state_dict() == state
+    assert _tell(optimizer, 2, -2.0, ("e",)) == _tell(restored, 2, -2.0, ("e",))
+
+
+@pytest.mark.parametrize(
+    "overrides,expected_size",
+    [
+        ({"buffer_size": 0}, 0.0),
+        ({"nobuffer": True}, 0.0),
+        ({"buffer_sample_size": 0}, 2.0),
+    ],
+)
+def test_directive_metadata_reports_retained_buffer_size_when_replay_is_disabled(
+    overrides: dict[str, Any], expected_size: float
+) -> None:
+    optimizer = _optimizer(**overrides)
+    directive = _tell(optimizer, 0, 2.0, ("a", "b"))
+    assert directive is not None
+    assert directive.metadata == {
+        "baseline": 0.0,
+        "advantage": 2.0,
+        "buffer_size": expected_size,
+    }
+    assert type(directive.metadata["buffer_size"]) is float
+    assert optimizer.ask(LoopContext(1, 18)).eval_example_ids == ()
+
+
 @pytest.mark.parametrize("decay,expected", [(0.0, (4.0, -2.0)), (1.0, (4.0, 2.0))])
 def test_ema_decay_endpoints(decay: float, expected: tuple[float, ...]) -> None:
     optimizer = _optimizer(ema_decay=decay)
@@ -628,7 +709,11 @@ def test_three_step_driver_resolves_buffer_updates_and_resumes_bit_exactly(
         assert update.examples == full.driver.store.get_by_ids(event.generated_ids)
         assert update.advantages == ((4.0, 0.0, -4.0)[step],) * 2
         assert event.source_train_flops == 16.0
-        assert event.optimizer_metrics == {}
+        assert event.optimizer_metrics == {
+            "baseline": (0.0, 2.0, 2.0)[step],
+            "advantage": (4.0, 0.0, -4.0)[step],
+            "buffer_size": (2.0, 3.0, 3.0)[step],
+        }
         if step:
             assert tuple(e.id for e in batches["buffer"]) == spec.eval_example_ids
             assert batches["buffer"] == full.driver.store.get_by_ids(

@@ -121,6 +121,8 @@ class ReinforceOptimizer:
         All generated IDs receive the same advantage in their original order.
         frozengen returns None after updating control state. Inputs are validated
         before any mutation; only the driver resolves IDs and updates the source.
+        Directive metadata records the old baseline, advantage, and retained
+        buffer size after appending the generated IDs, each as a plain float.
 
         Raises:
             ValueError: IDs are empty/invalid, or reward/derived values are nonfinite.
@@ -132,10 +134,11 @@ class ReinforceOptimizer:
         ):
             raise ValueError("generated_ids must be a nonempty tuple of nonblank IDs")
         reward = _finite_float(signal.value, "Signal reward")
-        advantage = _finite_float(reward - self._baseline, "Advantage")
+        old_baseline = self._baseline
+        advantage = _finite_float(reward - old_baseline, "Advantage")
         decay = self._config.ema_decay
         baseline = _finite_float(
-            decay * self._baseline + (1.0 - decay) * reward, "EMA baseline"
+            decay * old_baseline + (1.0 - decay) * reward, "EMA baseline"
         )
         self._baseline = baseline
         self._buffer.extend(generated_ids)
@@ -144,6 +147,11 @@ class ReinforceOptimizer:
         return UpdateDirective(
             example_ids=generated_ids,
             advantages=(advantage,) * len(generated_ids),
+            metadata={
+                "baseline": old_baseline,
+                "advantage": advantage,
+                "buffer_size": float(len(self._buffer)),
+            },
         )
 
     def state_dict(self) -> dict[str, Any]:

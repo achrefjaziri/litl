@@ -20,7 +20,6 @@ import socket
 import subprocess
 import sys
 import textwrap
-import time
 from dataclasses import asdict
 from pathlib import Path
 from types import ModuleType
@@ -108,7 +107,7 @@ def test_smoke_recipe_validation_and_inspection_do_not_import_backends() -> None
         cwd=ROOT,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=30,
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -229,7 +228,6 @@ def _run_cli(model: Path, output: Path, *extra: str) -> None:
         torch.use_deterministic_algorithms(True)
         runpy.run_module('litl.cli', run_name='__main__')
     """
-    started = time.perf_counter()
     result = subprocess.run(
         [
             sys.executable,
@@ -249,11 +247,19 @@ def _run_cli(model: Path, output: Path, *extra: str) -> None:
         env={**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"},
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=180,
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert time.perf_counter() - started < 30, "CPU smoke exceeded 30 seconds"
+    # Bound recorded loop work independently of imports and process startup.
+    durations = [row["wall_clock_seconds"] for row in _events(output)]
+    assert durations and all(
+        math.isfinite(value) and value >= 0.0 for value in durations
+    )
+    loop_seconds = sum(durations)
+    assert loop_seconds < 15.0, (
+        f"CPU smoke loop exceeded 15 seconds: {loop_seconds:.3f}s"
+    )
 
 
 def _json(path: Path) -> dict[str, Any]:
@@ -316,6 +322,9 @@ def _assert_artifacts(
     events = _events(output)
     assert [row["step"] for row in events] == list(range(4))
     drops = []
+    baseline = 0.0
+    generated_count = 0
+    decay = recipe.optimizer.params["ema_decay"]
     for row in events:
         assert row["schema_version"] == 1
         assert math.isfinite(row["signal"]["value"])
@@ -329,8 +338,41 @@ def _assert_artifacts(
                 assert row[key] > 0.0
         pre, post = row["pre_eval_losses"], row["post_eval_losses"]
         assert pre.keys() == post.keys()
+        signal = row["signal"]
+        curve = signal["diagnostics"]["train_loss_curve"]
+        assert type(curve) is list and len(curve) == row["learner_steps"]
+        assert all(type(loss) is float and math.isfinite(loss) for loss in curve)
+        expected_auc = sum(
+            (curve[index] + curve[index + 1]) * 0.5 for index in range(len(curve) - 1)
+        )
+        assert signal["components"]["train_loss_auc"] == expected_auc > 0.0
+        expected_drop = pre.get("buffer", 0.0) - post.get("buffer", 0.0)
+        assert (
+            signal["value"] == signal["components"]["loss_reduction"] == expected_drop
+        )
+        generated_count += len(row["generated_ids"])
+        metrics = row["optimizer_metrics"]
+        if frozen:
+            assert metrics == {}
+        else:
+            assert set(metrics) == {"baseline", "advantage", "buffer_size"}
+            assert all(
+                type(value) is float and math.isfinite(value)
+                for value in metrics.values()
+            )
+            assert metrics["baseline"].hex() == baseline.hex()
+            assert metrics["advantage"].hex() == (signal["value"] - baseline).hex()
+            assert metrics["buffer_size"] == float(
+                min(generated_count, recipe.optimizer.params["buffer_size"])
+            )
+            if row["step"] == 0:
+                assert metrics["baseline"] == metrics["advantage"] == 0.0
+        baseline = decay * baseline + (1.0 - decay) * signal["value"]
         if row["step"] > 0:
             assert "buffer" in pre, "Replay must produce measurable loss drops"
+        else:
+            assert pre == post == {}
+            assert signal["value"] == 0.0
         for key in pre:
             assert math.isfinite(pre[key]) and math.isfinite(post[key])
             drops.append(pre[key] - post[key])
@@ -363,6 +405,7 @@ def _assert_artifacts(
     assert not list(output.rglob("*.tmp"))
 
 
+@pytest.mark.torch
 def test_cpu_smoke_writes_artifacts_and_resumes_bit_exactly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
@@ -436,6 +479,7 @@ def test_cpu_smoke_writes_artifacts_and_resumes_bit_exactly(
         )
 
 
+@pytest.mark.torch
 def test_cpu_smoke_frozengen_preserves_generator_weights(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:

@@ -16,6 +16,7 @@ import math
 import os
 import random
 import shutil
+import socket
 import subprocess
 import sys
 import textwrap
@@ -34,6 +35,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litl.core.budget import estimate_forward_flops, estimate_train_flops
 from litl.core.config import RecipeConfig, validate_recipe
+from litl.core.errors import LitlError
 from litl.core.interfaces import (
     Capability,
     CheckpointRef,
@@ -373,6 +375,45 @@ def test_hf_entrypoint_is_declared_and_discoverable(hf_module: ModuleType) -> No
     assert PluginRegistry().get(SlotKind.SOURCE, "hf") is hf_module.HFSource
 
 
+@pytest.mark.torch
+@pytest.mark.parametrize("factory", ["constructor", "from_config"])
+def test_missing_local_model_path_is_actionable_domain_error(
+    hf_module: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    factory: str,
+) -> None:
+    missing = tmp_path / "not-created"
+    assert missing.is_absolute() and not missing.exists()
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+
+    def deny_network(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Missing local model paths must fail without network access")
+
+    monkeypatch.setattr(socket.socket, "connect", deny_network)
+    monkeypatch.setattr(socket, "create_connection", deny_network)
+    config = hf_module.HFSourceConfig(model=str(missing), device="cpu", dtype="float32")
+    create = (
+        hf_module.HFSource
+        if factory == "constructor"
+        else hf_module.HFSource.from_config
+    )
+    with pytest.raises(LitlError) as caught:
+        create(config)
+
+    diagnostic = str(caught.value)
+    assert str(missing) in diagnostic
+    explanation = diagnostic.replace(str(missing), "").lower()
+    assert "local" in explanation and "model" in explanation
+    assert any(
+        phrase in explanation for phrase in ("does not exist", "not found", "missing")
+    )
+    assert "repo id" not in diagnostic.lower()
+    assert "repo_id" not in diagnostic.lower()
+
+
+@pytest.mark.torch
 @pytest.mark.parametrize("override", [False, True])
 def test_generation_payload_provenance_and_exact_accounting(
     source_factory: Callable[..., SourceHarness], tiny_gpt2: Path, override: bool
@@ -428,6 +469,7 @@ def test_generation_payload_provenance_and_exact_accounting(
     assert result.flops == estimate_forward_flops(num_params, generated_tokens) > 0
 
 
+@pytest.mark.torch
 def test_generation_is_bit_exact_and_preserves_python_numpy_rng(
     source_factory: Callable[..., SourceHarness], deterministic_cpu: None
 ) -> None:
@@ -450,6 +492,7 @@ def test_generation_is_bit_exact_and_preserves_python_numpy_rng(
     assert dumps_plain(np.random.get_state()) == dumps_plain(numpy_rng)
 
 
+@pytest.mark.torch
 def test_control_state_is_plain_before_and_after_update(
     source_factory: Callable[..., SourceHarness],
 ) -> None:
@@ -468,6 +511,7 @@ def test_control_state_is_plain_before_and_after_update(
             source.update_weights(WeightUpdate(examples, (1.0, -0.5)))
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize("temperature", [0.7, 1.5])
 def test_update_uses_exact_temperature_scaled_completion_logprobs(
     source_factory: Callable[..., SourceHarness],
@@ -566,6 +610,7 @@ def _capture_adam_steps(
     return states, gradients
 
 
+@pytest.mark.torch
 def test_update_never_retokenizes_text(
     source_factory: Callable[..., SourceHarness], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -593,6 +638,7 @@ def test_update_never_retokenizes_text(
     _assert_tensor_tree_equal(_weights(left.model), _weights(right.model))
 
 
+@pytest.mark.torch
 def test_advantage_sign_moves_generated_token_logprob_in_opposite_directions(
     source_factory: Callable[..., SourceHarness],
 ) -> None:
@@ -606,6 +652,7 @@ def test_advantage_sign_moves_generated_token_logprob_in_opposite_directions(
     assert _mean_logprob(negative.model, batch) < before
 
 
+@pytest.mark.torch
 def test_update_metrics_flops_clipping_and_finite_weights(
     source_factory: Callable[..., SourceHarness], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -636,6 +683,7 @@ def test_update_metrics_flops_clipping_and_finite_weights(
     assert all(bool(torch.isfinite(p).all()) for p in harness.model.parameters())
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize(
     "case", ["empty", "length", "nan", "inf", "negative-inf", "token_ids", "prompt_len"]
 )
@@ -667,6 +715,7 @@ def test_update_rejects_invalid_inputs_before_mutating_weights(
     _assert_tensor_tree_equal(before, _weights(harness.model))
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize(
     "sampling", [SamplingParams(top_p=0.9), SamplingParams(top_k=8), None]
 )
@@ -685,6 +734,7 @@ def test_update_rejects_truncated_or_unrecorded_sampling(
     _assert_tensor_tree_equal(before, _weights(harness.model))
 
 
+@pytest.mark.torch
 @pytest.mark.usefixtures("deterministic_cpu")
 class TestHFSourceContracts(TrainableSourceContractTests):
     @pytest.fixture(autouse=True)
@@ -701,6 +751,7 @@ class TestHFSourceContracts(TrainableSourceContractTests):
         return WeightUpdate(examples, tuple(1.0 for _ in examples))
 
 
+@pytest.mark.torch
 def test_snapshot_restores_weights_and_adamw_next_step_bit_exactly(
     source_factory: Callable[..., SourceHarness],
     tmp_path: Path,
@@ -745,6 +796,7 @@ def test_snapshot_restores_weights_and_adamw_next_step_bit_exactly(
     _assert_tensor_tree_equal(expected_optimizer, states[-1])
 
 
+@pytest.mark.torch
 def test_snapshot_uses_safetensors_and_weights_only_optimizer_loading(
     source_factory: Callable[..., SourceHarness],
     tmp_path: Path,
@@ -789,6 +841,7 @@ def test_snapshot_uses_safetensors_and_weights_only_optimizer_loading(
     ), "Restore must load the nonempty AdamW state with weights_only=True"
 
 
+@pytest.mark.torch
 @pytest.mark.parametrize("action", ["imports", "manifest", "cli-help"])
 def test_core_stays_lazy_with_installed_hf_entrypoint(
     hf_module: ModuleType, tmp_path: Path, action: str

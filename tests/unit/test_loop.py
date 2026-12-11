@@ -1024,6 +1024,120 @@ def test_no_directive_skips_update_and_reports_zero_training(
     assert len(harness.store.lookups) == 2  # Evaluation resolution only.
     assert all(event.source_train_flops == 0.0 for event in harness.observer.events)
     assert all(row["source_train_flops"] == 0.0 for row in _events(tmp_path))
+    assert all(event.optimizer_metrics == {} for event in harness.observer.events)
+    assert all(row["optimizer_metrics"] == {} for row in _events(tmp_path))
+
+
+def test_optimizer_metrics_forward_only_finite_scalar_floats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = _harness(tmp_path, config=BudgetConfig(max_steps=1))
+    expected = {
+        "baseline": 1.25,
+        "advantage": -0.5,
+        "buffer_size": 2.0,
+        "negative_zero": -0.0,
+    }
+    metadata: dict[str, Any] = expected | {
+        "integer": 2,
+        "boolean": True,
+        "text": "2.0",
+        "missing": None,
+        "sequence": [2.0],
+        "mapping": {"value": 2.0},
+        "numpy_scalar": np.float32(2.0),
+        "array": np.array([2.0]),
+    }
+    original_metadata = dumps_plain(metadata, canonical=True)
+    original_tell = harness.optimizer.tell
+
+    def tell(
+        spec: GenerationSpec, generated_ids: tuple[str, ...], signal: SignalResult
+    ) -> UpdateDirective:
+        directive = original_tell(spec, generated_ids, signal)
+        assert directive is not None
+        return UpdateDirective(directive.example_ids, directive.advantages, metadata)
+
+    monkeypatch.setattr(harness.optimizer, "tell", tell)
+    assert harness.driver.run().completed_steps == 1
+    event = harness.observer.events[0]
+    assert event.optimizer_metrics == expected
+    assert all(type(value) is float for value in event.optimizer_metrics.values())
+    assert event.optimizer_metrics["negative_zero"].hex() == (-0.0).hex()
+    assert _events(tmp_path)[0]["optimizer_metrics"] == expected
+    assert dumps_plain(metadata, canonical=True) == original_metadata
+    assert isinstance(harness.source, MockTrainableSource)
+    assert (
+        dumps_plain(harness.source.updates[0].metadata, canonical=True)
+        == original_metadata
+    )
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {},
+        {"integer": 2, "boolean": True, "text": "2.0", "missing": None},
+    ],
+)
+def test_optimizer_metrics_are_empty_without_finite_float_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metadata: dict[str, Any]
+) -> None:
+    harness = _harness(tmp_path, config=BudgetConfig(max_steps=1))
+    original_tell = harness.optimizer.tell
+
+    def tell(
+        spec: GenerationSpec, generated_ids: tuple[str, ...], signal: SignalResult
+    ) -> UpdateDirective:
+        directive = original_tell(spec, generated_ids, signal)
+        assert directive is not None
+        return UpdateDirective(directive.example_ids, directive.advantages, metadata)
+
+    monkeypatch.setattr(harness.optimizer, "tell", tell)
+    assert harness.driver.run().completed_steps == 1
+    assert harness.observer.events[0].optimizer_metrics == {}
+    assert _events(tmp_path)[0]["optimizer_metrics"] == {}
+
+
+@pytest.mark.parametrize(
+    "metadata,message",
+    [
+        ({"valid": 1.0, "bad": float("nan")}, "finite"),
+        ({"valid": 1.0, "bad": float("inf")}, "finite"),
+        ({"valid": 1.0, "bad": -float("inf")}, "finite"),
+        ({"valid": 1.0, 1: 2.0}, "string"),
+        ({"valid": 1.0, None: 2.0}, "string"),
+        ({"valid": 1.0, ("metric",): 2.0}, "string"),
+    ],
+    ids=["nan", "positive-inf", "negative-inf", "int-key", "none-key", "tuple-key"],
+)
+def test_invalid_optimizer_metric_metadata_fails_before_source_update_or_events(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[Any, Any],
+    message: str,
+) -> None:
+    # Any keys deliberately exercise malformed third-party directive metadata.
+    harness = _harness(tmp_path, config=BudgetConfig(max_steps=1))
+    original_tell = harness.optimizer.tell
+
+    def tell(
+        spec: GenerationSpec, generated_ids: tuple[str, ...], signal: SignalResult
+    ) -> UpdateDirective:
+        directive = original_tell(spec, generated_ids, signal)
+        assert directive is not None
+        return UpdateDirective(directive.example_ids, directive.advantages, metadata)
+
+    monkeypatch.setattr(harness.optimizer, "tell", tell)
+    with pytest.raises(ValueError, match=message):
+        harness.driver.run()
+    assert isinstance(harness.source, MockTrainableSource)
+    assert harness.source.updates == []
+    assert "update_weights" not in harness.trace
+    assert harness.observer.events == []
+    assert len(harness.observer.starts) == len(harness.observer.ends) == 1
+    if (tmp_path / "events.jsonl").exists():
+        assert _events(tmp_path) == []
 
 
 def test_directive_to_nontrainable_source_fails_and_ends_observers(

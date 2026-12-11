@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import math
 import os
 import random
 import re
@@ -436,7 +437,18 @@ class LoopDriver:
         signal = self.signal.compute(artifacts, ctx)
         directive = self.optimizer.tell(spec, generated_ids, signal)
         update_result = UpdateResult(flops=0.0)
+        optimizer_metrics: dict[str, float] = {}
         if directive is not None:
+            for key, value in directive.metadata.items():
+                if type(value) is not float:
+                    continue
+                if not isinstance(key, str):
+                    raise ValueError(f"Optimizer metric key must be a string: {key!r}")
+                if not math.isfinite(value):
+                    raise ValueError(
+                        f"Optimizer metric {key!r} must be finite; got {value!r}"
+                    )
+                optimizer_metrics[key] = value
             if not isinstance(self.source, TrainableSource):
                 raise CapabilityMismatchError(
                     "Optimizer returned an update directive for a non-trainable source"
@@ -486,6 +498,7 @@ class LoopDriver:
             pre_eval_losses=artifacts.pre_eval_losses,
             post_eval_losses=artifacts.post_eval_losses,
             source_metrics=result.metrics | update_result.metrics,
+            optimizer_metrics=optimizer_metrics,
         )
         for observer in self.observers:
             observer.on_step(deepcopy(event))

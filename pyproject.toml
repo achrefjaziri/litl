@@ -86,6 +86,7 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 addopts = "--strict-markers"
 markers = [
+    "torch: tests requiring optional PyTorch dependencies",
     "integration: tests requiring live optional backends",
     "gpu: tests requiring CUDA GPUs",
 ]

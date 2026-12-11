@@ -9,6 +9,18 @@ import numpy as np
 import pytest
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    # Pass A cannot edit pyproject.toml. Permit strict-marker collection while
+    # test_torch_marker_is_registered_in_project_config checks the real contract.
+    if not any(
+        marker.split(":", 1)[0].strip() == "torch"
+        for marker in config.getini("markers")
+    ):
+        config.addinivalue_line(
+            "markers", "torch: tests requiring optional PyTorch dependencies"
+        )
+
+
 @pytest.fixture
 def deterministic_cpu() -> Iterator[None]:
     """Pin CPU randomness and restore caller state even when a test fails."""
