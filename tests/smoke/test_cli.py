@@ -1221,3 +1221,167 @@ assert not any(name == 'torch' or name.startswith('torch.') for name in sys.modu
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("arguments", [["--help"], ["search", "--help"]])
+def test_cli_help_without_optional_ml_backends(arguments: list[str]) -> None:
+    script = f"""
+import importlib.abc
+import importlib.util
+import sys
+
+blocked = {{"torch", "transformers"}}
+attempted = []
+original_find_spec = importlib.util.find_spec
+
+class NoBackend(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in blocked:
+            attempted.append(fullname)
+            raise AssertionError("Unexpected backend import: " + fullname)
+        return None
+
+def absent_backends(name, package=None):
+    if name.split(".")[0] in blocked:
+        return None
+    return original_find_spec(name, package)
+
+sys.meta_path.insert(0, NoBackend())
+importlib.util.find_spec = absent_backends
+from litl.cli import main
+
+try:
+    main({arguments!r})
+except SystemExit as error:
+    assert error.code == 0
+else:
+    raise AssertionError("CLI help must exit successfully")
+assert attempted == []
+assert not any(name.split(".")[0] in blocked for name in sys.modules)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "usage:" in result.stdout.lower()
+
+
+def test_hf_recipe_validation_and_inspection_without_optional_ml_backends(
+    tmp_path: Path,
+) -> None:
+    """Use a schema-only signal to isolate existing HF/REINFORCE lazy loading."""
+    recipe_path = tmp_path / "schema-inspection.yaml"
+    recipe_path.write_text(
+        yaml.safe_dump(
+            {
+                "name": "schema-inspection",
+                "loop": {"batch_size": 2},
+                "budget": {"max_steps": 4},
+                "source": {"type": "hf", "params": {"model": "unused-local-model"}},
+                "learner": {"type": "hf", "params": {"model": "unused-local-model"}},
+                "signal": {"type": "test-schema-only"},
+                "optimizer": {
+                    "type": "reinforce",
+                    "params": {
+                        "batch_size": 2,
+                        "buffer_size": 4,
+                        "buffer_sample_size": 2,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    script = f"""
+import importlib.abc
+import importlib.machinery
+import importlib.util
+import sys
+from pathlib import Path
+from typing import ClassVar
+
+blocked = {{"torch", "transformers"}}
+attempted = []
+missing = set(blocked)
+original_find_spec = importlib.util.find_spec
+
+class NoBackend(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in blocked:
+            attempted.append(fullname)
+            raise AssertionError("Unexpected backend import: " + fullname)
+        return None
+
+def backend_specs(name, package=None):
+    if name in missing:
+        return None
+    if name in blocked:
+        return importlib.machinery.ModuleSpec(name, loader=None)
+    return original_find_spec(name, package)
+
+sys.meta_path.insert(0, NoBackend())
+importlib.util.find_spec = backend_specs
+from pydantic import BaseModel, ConfigDict
+from litl.core.config import load_recipe
+from litl.core.registry import PluginRegistry, SlotKind
+from litl.learners.hf import HFLearner, HFLearnerConfig
+from litl.optimizers.reinforce import ReinforceOptimizer, ReinforceOptimizerConfig
+from litl.sources.hf import HFSource, HFSourceConfig
+
+class EmptyParams(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+class SchemaOnlySignal:
+    config_schema: ClassVar[type[BaseModel]] = EmptyParams
+
+    def __init__(self):
+        raise AssertionError("Recipe validation must not construct any slot")
+
+registry = PluginRegistry()
+registry.register(SlotKind.SIGNAL, "test-schema-only", SchemaOnlySignal)
+assert registry.get(SlotKind.SOURCE, "hf") is HFSource
+assert registry.get(SlotKind.LEARNER, "hf") is HFLearner
+assert registry.get(SlotKind.OPTIMIZER, "reinforce") is ReinforceOptimizer
+validated = load_recipe(Path({str(recipe_path)!r}), registry=registry)
+assert isinstance(validated.source_params, HFSourceConfig)
+assert isinstance(validated.learner_params, HFLearnerConfig)
+assert isinstance(validated.optimizer_params, ReinforceOptimizerConfig)
+resolved = validated.resolved_recipe()
+assert resolved.source.params["device"] == "cpu"
+assert resolved.learner.params["device"] == "cpu"
+assert resolved.optimizer.params["ema_decay"] == 0.99
+assert len(resolved.canonical_hash()) == 64
+assert len(resolved.resume_fingerprint()) == 64
+assert attempted == []
+assert not any(name.split(".")[0] in blocked for name in sys.modules)
+
+# Each dependency is absent independently; construction must explain the extra.
+for missing_dependency in sorted(blocked):
+    missing = {{missing_dependency}}
+    for slot, params in (
+        (HFSource, validated.source_params),
+        (HFLearner, validated.learner_params),
+    ):
+        try:
+            slot.from_config(params)
+        except ImportError as error:
+            assert "requires " + missing_dependency in str(error)
+            assert "install litl[torch]" in str(error)
+        else:
+            raise AssertionError(slot.__name__ + " must reject a missing backend")
+assert attempted == []
+assert not any(name.split(".")[0] in blocked for name in sys.modules)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

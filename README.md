@@ -1,0 +1,104 @@
+# litl
+
+`litl` is a learner-in-the-loop synthetic-data framework. A YAML recipe connects
+generation, learner updates, feedback, and optimization. `LoopDriver` owns
+execution, storage, compute accounting, telemetry, and checkpoints.
+
+## Install
+
+From a checkout, with Python 3.11 or newer:
+
+```bash
+uv sync                 # Core library and development tools; no ML frameworks
+uv sync --extra torch   # Also install Torch, Transformers, and safetensors
+```
+
+With pip, use `pip install -e .` for core or `pip install -e '.[torch]'` for HF
+execution. The optional `litl[torch]` dependencies load when an HF slot is
+constructed. CLI help and recipe validation work without them. Core installation
+does not run HF models; other extras are currently placeholders.
+
+## Six-slot architecture
+
+| Slot | Responsibility |
+| --- | --- |
+| Source | Generate examples; optionally condition generation or update weights. |
+| Learner | Evaluate examples, probe with rollback, or retain training updates. |
+| Signal | Turn learner measurements into a scalar reward and diagnostics. |
+| Optimizer | Choose generation requests and return updates referencing example IDs. |
+| Trainer | Train a final model from a dataset or RL environment. |
+| Evaluator | Measure a model on an evaluation task. |
+
+The search loop uses the first four slots. Trainer/evaluator adapters and scaling
+commands are later ladder steps. Observers consume events without changing the
+run. Slots exchange plain Python, NumPy, or Pydantic values, never framework
+tensors. Source capabilities are sets checked against optimizer requirements.
+
+## FLOPs accounting
+
+Generation/forward work is estimated as `2 * N * D`; training as `6 * N * D`,
+where `N` is parameter count and `D` is processed tokens. Events report generation,
+source training, and learner FLOPs separately. The current HF source counts
+completion tokens; long prompt processing is not yet included in its estimate.
+
+`0.0` means known zero work, such as a skipped generator update. `None` means
+unknown work and becomes JSON `null`; any unknown slot makes total FLOPs unknown.
+A FLOPs budget rejects unknown compute. Steps, generated tokens, learner updates,
+and elapsed seconds are tracked separately.
+
+## Offline CPU smoke
+
+Run from the repository root after installing the Torch extra. Prepare the local
+model once; this creates a deterministic two-layer GPT-2 of roughly 1M parameters
+and a tokenizer from the committed synthetic corpus, with no network download:
+
+```bash
+uv run --extra torch python examples/prepare_smoke_model.py --out /tmp/litl-smoke-model
+```
+
+The preparation command refuses to overwrite an existing directory. Reuse the
+prepared model on later runs. For a different model directory, pass matching
+`--set source.params.model=PATH --set learner.params.model=PATH` to search.
+
+Run four CPU steps, with single-threaded math and offline model loading:
+
+```bash
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false \
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+uv run --extra torch litl search recipes/epigen_smoke.yaml --out /tmp/litl-smoke-run
+```
+
+`recipes/epigen_smoke.yaml` links to `examples/epigen_smoke.yaml`; either path
+works. Use a fresh output directory for each new run. Expect four JSONL step
+events, eight generated examples and logged samples, and committed checkpoints
+at steps 2 and 4. The CPU smoke target is under 30 seconds after dependencies
+are installed. The CLI currently has no success summary; inspect
+`manifest.json`, `events.jsonl`, `samples.parquet`, and `checkpoints/` in `--out`.
+
+To exercise resume manually, first run into a fresh output directory with
+`--set budget.max_steps=2`. Repeat the command with
+`--resume /path/to/run/checkpoints/step_000002` and omit that budget override.
+Keep the same output directory, seed, and model paths. Only budget changes are
+allowed on resume; the initial manifest stays unchanged and continuation details
+go to `resume_history.jsonl`. A checkpoint needs its owning run's store shards.
+
+The smoke uses `hf` source/learner, `epiplexity`, and `reinforce`. Its signal sums
+evaluation loss drops and reports training-loss AUC separately. The initial empty
+replay buffer gives zero reward. Upstream current-plus-replay reward fidelity and
+the GPU health gate remain unverified; this run establishes CPU integration.
+
+## Checks
+
+```bash
+uv sync --all-groups --extra torch
+make check
+uv run --extra torch pytest tests/smoke/test_cpu_smoke.py -v
+```
+
+The core-only CI job checks lint and strict types over all files, then runs tests
+that do not require HF execution. The opt-in Torch job (`workflow_dispatch` with
+`run_torch_tests=true`) runs the full suite, including offline smoke,
+frozen-generator weights, and bit-exact resume checks.
+
+See [DESIGN](docs/DESIGN.md), [LADDER](docs/LADDER.md), and
+[PROGRESS](docs/PROGRESS.md) for invariants, scope, and verification evidence.

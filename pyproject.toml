@@ -6,6 +6,7 @@ build-backend = "hatchling.build"
 name = "litl"
 version = "0.1.0"
 description = "Learner-in-the-loop synthetic data and benchmarking framework"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2",
@@ -25,6 +26,9 @@ hf = "litl.learners.hf:HFLearner"
 
 [project.entry-points."litl.optimizers"]
 reinforce = "litl.optimizers.reinforce:ReinforceOptimizer"
+
+[project.entry-points."litl.signals"]
+epiplexity = "litl.signals.epiplexity:EpiplexitySignal"
 
 [project.optional-dependencies]
 torch = [

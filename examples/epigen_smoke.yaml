@@ -1,0 +1,43 @@
+# Prepare this local model with examples/prepare_smoke_model.py; no Hub download.
+# CPU smoke sizes are deliberately smaller than the pinned EpiGen experiment.
+name: epigen-cpu-smoke
+source:
+  type: hf
+  params:
+    model: /tmp/litl-smoke-model
+    device: cpu
+    dtype: float32
+    lr: 0.0001
+    max_new_tokens: 8
+    sampling_params:
+      temperature: 1.0
+      top_p: 1.0
+      top_k: 0
+learner:
+  type: hf
+  params:
+    model: /tmp/litl-smoke-model
+    device: cpu
+    dtype: float32
+    lr: 0.001
+    inner_steps: 2
+signal:
+  type: epiplexity
+optimizer:
+  type: reinforce
+  params:
+    batch_size: 2
+    ema_decay: 0.99
+    buffer_size: 8
+    buffer_sample_size: 2
+    frozengen: false
+    nobuffer: false
+loop:
+  batch_size: 2
+  probe_steps: 2
+  probe_mode: stateful
+  seed: 42
+  checkpoint_every: 2
+  sample_log_every: 1
+budget:
+  max_steps: 4

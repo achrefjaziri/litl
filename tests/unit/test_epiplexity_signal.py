@@ -1,0 +1,187 @@
+"""Analytic and failure contracts for the Step 11 signal prerequisite."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import textwrap
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import BaseModel, ValidationError
+
+from litl.core.interfaces import ArtifactRequest, LoopContext, ProbeArtifacts
+from litl.signals.epiplexity import EpiplexitySignal, EpiplexitySignalConfig
+from litl.testing import SignalContractTests
+
+ROOT = Path(__file__).resolve().parents[2]
+CONTEXT = LoopContext(step=0, seed=42)
+
+
+def _signal() -> EpiplexitySignal:
+    return EpiplexitySignal.from_config(EpiplexitySignalConfig())
+
+
+def _artifacts(**overrides: Any) -> ProbeArtifacts:
+    values: dict[str, Any] = {
+        "pre_eval_losses": {"buffer": 3.0, "held_out": 1.0},
+        "post_eval_losses": {"buffer": 1.0, "held_out": 1.5},
+        "train_loss_curve": (4.0, 2.0, 1.0),
+        "learner_steps": 3,
+    }
+    return ProbeArtifacts(**(values | overrides))
+
+
+def test_signed_sum_and_trapezoidal_area_preserve_inputs() -> None:
+    artifacts = _artifacts()
+    original = deepcopy(artifacts)
+    signal = _signal()
+    result = signal.compute(artifacts, CONTEXT)
+    assert result.value == 1.5
+    assert result.components == {"loss_reduction": 1.5, "train_loss_auc": 4.5}
+    assert artifacts == original
+    assert signal.compute(artifacts, CONTEXT) == result
+    result.components["loss_reduction"] = -100.0
+    assert signal.compute(artifacts, CONTEXT).value == 1.5
+
+
+def test_first_empty_replay_and_single_training_loss_are_known_zero() -> None:
+    result = _signal().compute(
+        ProbeArtifacts(train_loss_curve=(2.0,), learner_steps=1), CONTEXT
+    )
+    assert result.value == 0.0
+    assert result.components == {"loss_reduction": 0.0, "train_loss_auc": 0.0}
+
+
+def test_worsening_evaluation_loss_produces_negative_reward() -> None:
+    result = _signal().compute(
+        _artifacts(pre_eval_losses={"buffer": 1.0}, post_eval_losses={"buffer": 3.0}),
+        CONTEXT,
+    )
+    assert result.value == -2.0
+
+
+def test_schema_and_artifact_request() -> None:
+    signal = _signal()
+    assert signal.config_schema is EpiplexitySignalConfig
+    assert signal.requires_stateful_probe is True
+    assert signal.artifact_request() == ArtifactRequest(
+        pre_eval_losses=True, post_eval_losses=True, train_loss_curve=True
+    )
+    assert EpiplexitySignalConfig.model_fields == {}
+    config = EpiplexitySignalConfig()
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        EpiplexitySignalConfig.model_validate({"reward_scale": 1.0})
+    with pytest.raises(ValidationError, match="frozen_instance"):
+        config.__setattr__("reward_scale", 1.0)
+
+    class WrongConfig(BaseModel):
+        pass
+
+    with pytest.raises(TypeError, match="EpiplexitySignalConfig"):
+        EpiplexitySignal.from_config(WrongConfig())
+
+
+@pytest.mark.parametrize("pre,post", [({}, {"buffer": 1.0}), ({"a": 1.0}, {})])
+def test_mismatched_evaluation_keys_fail(
+    pre: dict[str, float], post: dict[str, float]
+) -> None:
+    with pytest.raises(ValueError, match="matching keys"):
+        _signal().compute(
+            _artifacts(pre_eval_losses=pre, post_eval_losses=post), CONTEXT
+        )
+
+
+@pytest.mark.parametrize("curve", [(), [], (True,), ("1.0",), (None,)])
+def test_missing_or_malformed_training_curve_fails(curve: object) -> None:
+    with pytest.raises(ValueError, match="train_loss_curve|Training loss"):
+        _signal().compute(_artifacts(train_loss_curve=curve), CONTEXT)
+
+
+@pytest.mark.parametrize("field", ["pre_eval_losses", "post_eval_losses", "curve"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_nonfinite_losses_fail_without_mutation(field: str, value: float) -> None:
+    updates: dict[str, Any] = (
+        {"train_loss_curve": (value,)}
+        if field == "curve"
+        else {field: {"buffer": value, "held_out": 1.0}}
+    )
+    artifacts = _artifacts(**updates)
+    original = repr(artifacts)
+    with pytest.raises(ValueError, match="finite number"):
+        _signal().compute(artifacts, CONTEXT)
+    assert repr(artifacts) == original
+
+
+@pytest.mark.parametrize("value", [True, "1.0", None, 10**400])
+def test_invalid_evaluation_numbers_fail(value: object) -> None:
+    with pytest.raises(ValueError, match="Pre-evaluation loss.*finite number"):
+        _signal().compute(
+            _artifacts(pre_eval_losses={"buffer": value, "held_out": 1.0}), CONTEXT
+        )
+
+
+@pytest.mark.parametrize(
+    "updates,diagnostic",
+    [
+        (
+            {
+                "pre_eval_losses": {"buffer": 1e308},
+                "post_eval_losses": {"buffer": -1e308},
+            },
+            "Loss reduction",
+        ),
+        ({"train_loss_curve": (1e308, 1e308, 1e308)}, "Training loss AUC"),
+    ],
+)
+def test_overflowed_results_fail(updates: dict[str, Any], diagnostic: str) -> None:
+    with pytest.raises(ValueError, match=diagnostic):
+        _signal().compute(_artifacts(**updates), CONTEXT)
+
+
+def test_malformed_evaluation_maps_fail_actionably() -> None:
+    with pytest.raises(ValueError, match="named mappings"):
+        _signal().compute(_artifacts(pre_eval_losses=[]), CONTEXT)
+    with pytest.raises(ValueError, match="keys must be strings"):
+        _signal().compute(
+            _artifacts(pre_eval_losses={1: 2.0}, post_eval_losses={1: 1.0}), CONTEXT
+        )
+
+
+def test_import_and_compute_do_not_load_backends_or_numpy() -> None:
+    script = """
+        import importlib.abc
+        import sys
+        blocked = {'torch', 'transformers', 'safetensors', 'numpy'}
+        class NoBackend(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname.split('.')[0] in blocked:
+                    raise AssertionError('Unexpected import: ' + fullname)
+                return None
+        sys.meta_path.insert(0, NoBackend())
+        from litl.core.interfaces import LoopContext, ProbeArtifacts
+        from litl.signals.epiplexity import EpiplexitySignal, EpiplexitySignalConfig
+        signal = EpiplexitySignal.from_config(EpiplexitySignalConfig())
+        assert signal.compute(ProbeArtifacts(train_loss_curve=(1.0,)),
+                              LoopContext(step=0, seed=42)).value == 0.0
+        assert not blocked.intersection(sys.modules)
+    """
+    result = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(script)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+class TestEpiplexitySignalContract(SignalContractTests):
+    make_signal = staticmethod(_signal)
+    make_probe_artifacts = staticmethod(_artifacts)
+
+    def make_loop_context(self) -> LoopContext:
+        return CONTEXT
