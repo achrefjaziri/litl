@@ -51,6 +51,7 @@ from pydantic import BaseModel
 
 from litl.core.interfaces import (
     ArtifactRequest,
+    BatchLoss,
     Capability,
     CheckpointRef,
     EvalEvent,
@@ -65,6 +66,7 @@ from litl.core.interfaces import (
     Optimizer,
     ProbeArtifacts,
     Provenance,
+    RollbackOptimizerInit,
     SamplingParams,
     Signal,
     SignalResult,
@@ -392,7 +394,7 @@ class LearnerContractTests:
         """
         raise NotImplementedError
 
-    def make_eval_batches(self) -> dict[str, tuple[Example, ...]]:
+    def make_eval_batches(self) -> dict[str, tuple[tuple[Example, ...], ...]]:
         """Return named evaluation batches compatible with the learner.
 
         Raises:
@@ -451,13 +453,17 @@ class LearnerContractTests:
         return None
 
     def _probe(
-        self, learner: Learner, hooks: tuple[HookSpec, ...] = ()
+        self,
+        learner: Learner,
+        hooks: tuple[HookSpec, ...] = (),
+        optimizer_init: RollbackOptimizerInit = RollbackOptimizerInit.CARRY,
     ) -> ProbeArtifacts:
         return learner.probe(
             self.make_probe_examples(),
             eval_batches=self.make_eval_batches(),
             steps=2,
             seed=17,
+            optimizer_init=optimizer_init,
             request=ArtifactRequest(
                 pre_eval_losses=True,
                 post_eval_losses=True,
@@ -527,8 +533,17 @@ class LearnerContractTests:
         names = self.make_eval_batches().keys()
         assert result.pre_eval_losses.keys() == names
         assert result.post_eval_losses.keys() == names
-        _assert_metrics(result.pre_eval_losses)
-        _assert_metrics(result.post_eval_losses)
+        for mapping in (result.pre_eval_losses, result.post_eval_losses):
+            for name, losses in mapping.items():
+                assert type(losses) is tuple
+                assert len(losses) == len(self.make_eval_batches()[name])
+                for loss in losses:
+                    assert isinstance(loss, BatchLoss)
+                    assert type(loss.loss_sum) in (float, int)
+                    assert math.isfinite(loss.loss_sum)
+                    assert type(loss.n_tokens) is int and loss.n_tokens > 0
+                    assert loss.mean == loss.loss_sum / loss.n_tokens
+                _assert_persistable(losses)
         assert isinstance(result.train_loss_curve, tuple)
         assert len(result.train_loss_curve) == 2
         assert all(
@@ -700,7 +715,6 @@ class SignalContractTests:
         assert isinstance(signal, Signal)
         _assert_schema(signal)
         assert isinstance(signal.artifact_request(), ArtifactRequest)
-        assert type(getattr(type(signal), "requires_stateful_probe", False)) is bool
 
     def test_signal_purity(self) -> None:
         """Assert finite plain results, repeatability, and unchanged inputs."""
@@ -843,9 +857,13 @@ class ObserverContractTests:
                 source_gen_flops=flops,
                 source_train_flops=flops,
                 learner_flops=flops,
+                measure_learner_flops=0.0,
+                update_learner_flops=flops,
+                learner_steps=2,
+                persistent_learner_steps=2,
                 conditioning={"weights": [0.25, 0.75]},
-                pre_eval_losses={"eval": 1.0},
-                post_eval_losses={"eval": 0.5},
+                pre_eval_losses={"eval": (BatchLoss(2.0, 2),)},
+                post_eval_losses={"eval": (BatchLoss(1.0, 2),)},
                 source_metrics={"tokens": 2.0},
                 optimizer_metrics={"reward": 1.0},
             )

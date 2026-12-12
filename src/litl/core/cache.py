@@ -149,11 +149,11 @@ class ContentAddressedCache:
             state = json.loads(self._index_path.read_text())
             if (
                 type(state) is not dict
-                or state.get("version") != 1
+                or state.get("version") != 2
                 or type(state.get("entries")) is not list
             ):
                 raise ValueError(
-                    "Cache index requires version=1 and an ordered entries list"
+                    "Cache index requires version=2 and an ordered entries list"
                 )
             for item in state["entries"]:
                 if type(item) is not dict:
@@ -224,7 +224,7 @@ class ContentAddressedCache:
 
         Returns:
             Artifacts, or None on a miss or is_deterministic=False. A hit cannot
-            substitute for a STATEFUL learner's weight transition.
+            substitute for a persistent learner's weight transition.
 
         Raises:
             TypeError: A key is not a string or decoded fields are incompatible.
@@ -259,7 +259,7 @@ class ContentAddressedCache:
 
     def _persist_index(self, entries: dict[str, int]) -> None:
         state = {
-            "version": 1,
+            "version": 2,
             "entries": [
                 {"file": name, "bytes": size} for name, size in entries.items()
             ],

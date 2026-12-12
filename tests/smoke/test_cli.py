@@ -42,7 +42,6 @@ from litl.core.interfaces import (
     GenerationSpec,
     LoopContext,
     ProbeArtifacts,
-    ProbeMode,
     Provenance,
     SignalResult,
     StepEvent,
@@ -535,6 +534,14 @@ class CorpusSource:
         self.cursor = state["cursor"]
 
 
+def _group_losses(groups: dict[str, Any], mean: float) -> Any:
+    batch_loss = importlib.import_module("litl.core.interfaces").BatchLoss
+    return {
+        name: tuple(batch_loss(mean * len(batch), len(batch)) for batch in batches)
+        for name, batches in groups.items()
+    }
+
+
 class StatefulLearner:
     config_schema: ClassVar[type[BaseModel]] = LearnerParams
     factory_params: ClassVar[list[LearnerParams]] = []
@@ -556,10 +563,11 @@ class StatefulLearner:
         self,
         examples: tuple[Example, ...],
         *,
-        eval_batches: dict[str, tuple[Example, ...]],
+        eval_batches: dict[str, Any],
         request: ArtifactRequest,
         steps: int,
         seed: int,
+        optimizer_init: Any = "carry",
     ) -> ProbeArtifacts:
         weight, control = self.weight, self.state_dict()
         try:
@@ -588,7 +596,7 @@ class StatefulLearner:
         self,
         examples: tuple[Example, ...],
         *,
-        eval_batches: dict[str, tuple[Example, ...]],
+        eval_batches: dict[str, Any],
         request: ArtifactRequest,
         steps: int,
         seed: int,
@@ -598,8 +606,8 @@ class StatefulLearner:
         self.weight -= self.step_size * steps
         self.completed_steps += steps
         return ProbeArtifacts(
-            pre_eval_losses=dict.fromkeys(eval_batches, before),
-            post_eval_losses=dict.fromkeys(eval_batches, self.weight),
+            pre_eval_losses=_group_losses(eval_batches, before),
+            post_eval_losses=_group_losses(eval_batches, self.weight),
             train_loss_curve=(before, self.weight),
             flops=96.0 * len(examples) * steps,
             learner_steps=steps,
@@ -653,9 +661,17 @@ class SequentialOptimizer:
         self.reward = 0.0
 
     def ask(self, ctx: LoopContext) -> GenerationSpec:
-        return GenerationSpec(
-            f"spec-{ctx.step}", n=self.batch_size, eval_example_ids=self.buffer
+        result = importlib.import_module("litl.core.interfaces").GenerationSpec(
+            f"spec-{ctx.step}",
+            n=self.batch_size,
+            evals={
+                "buffer": importlib.import_module("litl.core.interfaces").EvalRequest(
+                    batches=(self.buffer,) if self.buffer else (),
+                )
+            },
         )
+        assert isinstance(result, GenerationSpec)
+        return result
 
     def tell(
         self, spec: GenerationSpec, generated_ids: tuple[str, ...], signal: SignalResult
@@ -787,7 +803,7 @@ def test_cli_five_step_search_writes_artifacts_and_instantiates_typed_plugins(
     manifest = _strict_json(run_dir / "manifest.json")
     assert manifest["recipe"] == recipe.model_dump(mode="json")
     assert manifest["seed"] == 11
-    assert manifest["recipe"]["loop"]["probe_mode"] == ProbeMode.STATEFUL.value
+    assert manifest["recipe"]["loop"]["learner_plan"] == "persistent"
     assert manifest["canonical_hash"] == recipe.canonical_hash()
     events = _step_records(run_dir)
     assert [row["step"] for row in events] == list(range(5))

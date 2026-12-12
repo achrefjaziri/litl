@@ -2,7 +2,7 @@
 
 LADDER specifies recipes/epigen_smoke.yaml and four steps on a two-layer GPT-2.
 PROGRESS supersedes the older hf_causal_lm/hf_stateful names with hf/hf and
-loop.probe_mode=stateful. The epiplexity signal remains a real prerequisite;
+loop.learner_plan=persistent. The epiplexity signal remains a real prerequisite;
 these tests never replace it with a stand-in. Only local model paths are
 overridden for execution, using a deterministic model built without downloads.
 Missing deliverables fail inside tests, before optional-backend setup.
@@ -28,7 +28,6 @@ from typing import Any
 import pytest
 
 from litl.core.config import RecipeConfig, load_recipe
-from litl.core.interfaces import ProbeMode
 from litl.core.registry import PluginRegistry
 from litl.core.store import ExampleStore, dumps_plain, loads_plain
 
@@ -53,7 +52,8 @@ def test_smoke_recipe_validates_real_slots_and_bounded_cpu_settings() -> None:
     assert recipe.source.type == recipe.learner.type == "hf"
     assert recipe.signal.type == "epiplexity"
     assert recipe.optimizer.type == "reinforce"
-    assert recipe.loop.probe_mode is ProbeMode.STATEFUL
+    loop: Any = recipe.loop
+    assert loop.learner_plan.value == "persistent"
     assert recipe.budget.max_steps == 4
     assert recipe.loop.checkpoint_every in (1, 2), "Commit step 2 for resume"
     assert recipe.loop.sample_log_every is not None
@@ -117,7 +117,7 @@ def test_smoke_recipe_validation_and_inspection_do_not_import_backends() -> None
 
 @pytest.mark.parametrize(
     "override,diagnostic",
-    [("budget.max_steps=0", "max_steps"), ("loop.probe_mode=stateless", "stateful")],
+    [("budget.max_steps=0", "max_steps"), ("loop.probe_mode=stateless", "probe_mode")],
 )
 def test_invalid_smoke_recipe_fails_before_output(
     tmp_path: Path,
@@ -311,8 +311,20 @@ def _snapshot(checkpoint: Path, state: dict[str, Any], slot: str) -> Path:
     return path
 
 
+def _group_mean(batches: list[dict[str, Any]]) -> float:
+    if not batches:
+        return 0.0
+    return float(
+        sum(b["loss_sum"] for b in batches) / sum(b["n_tokens"] for b in batches)
+    )
+
+
 def _assert_artifacts(
-    output: Path, recipe: RecipeConfig, *, frozen: bool = False
+    output: Path,
+    recipe: RecipeConfig,
+    *,
+    frozen: bool = False,
+    plan: str = "persistent",
 ) -> None:
     import pyarrow.parquet as pq
 
@@ -328,10 +340,19 @@ def _assert_artifacts(
     generated_count = 0
     decay = recipe.optimizer.params["ema_decay"]
     for row in events:
-        assert row["schema_version"] == 1
+        assert row["schema_version"] == 2
         assert math.isfinite(row["signal"]["value"])
         assert row["generated_tokens"] > 0
-        assert row["learner_steps"] == recipe.loop.probe_steps
+        assert row["learner_steps"] == recipe.loop.probe_steps * (
+            2 if plan == "measure_then_persist" else 1
+        )
+        assert row["persistent_learner_steps"] == recipe.loop.probe_steps
+        assert row["update_learner_flops"] > 0.0
+        assert row["measure_learner_flops"] == (
+            0.0
+            if plan == "persistent"
+            else row["learner_flops"] - row["update_learner_flops"]
+        )
         for key in FLOPS_FIELDS:
             assert isinstance(row[key], float) and math.isfinite(row[key])
             if key == "source_train_flops" and frozen:
@@ -342,13 +363,13 @@ def _assert_artifacts(
         assert pre.keys() == post.keys()
         signal = row["signal"]
         curve = signal["diagnostics"]["train_loss_curve"]
-        assert type(curve) is list and len(curve) == row["learner_steps"]
+        assert type(curve) is list and len(curve) == recipe.loop.probe_steps
         assert all(type(loss) is float and math.isfinite(loss) for loss in curve)
         expected_auc = sum(
             (curve[index] + curve[index + 1]) * 0.5 for index in range(len(curve) - 1)
         )
         assert signal["components"]["train_loss_auc"] == expected_auc > 0.0
-        expected_drop = pre.get("buffer", 0.0) - post.get("buffer", 0.0)
+        expected_drop = _group_mean(pre["buffer"]) - _group_mean(post["buffer"])
         assert (
             signal["value"] == signal["components"]["loss_reduction"] == expected_drop
         )
@@ -373,11 +394,14 @@ def _assert_artifacts(
         if row["step"] > 0:
             assert "buffer" in pre, "Replay must produce measurable loss drops"
         else:
-            assert pre == post == {}
+            assert pre == post == {"buffer": []}
             assert signal["value"] == 0.0
         for key in pre:
-            assert math.isfinite(pre[key]) and math.isfinite(post[key])
-            drops.append(pre[key] - post[key])
+            for loss in (*pre[key], *post[key]):
+                assert set(loss) == {"loss_sum", "n_tokens"}
+                assert math.isfinite(loss["loss_sum"])
+                assert type(loss["n_tokens"]) is int and loss["n_tokens"] > 0
+            drops.append(_group_mean(pre[key]) - _group_mean(post[key]))
     assert drops and any(drop > 0.0 for drop in drops), "Expected a finite loss drop"
     ids = tuple(item for row in events for item in row["generated_ids"])
     assert len(set(ids)) == len(ids) == 4 * recipe.optimizer.params["batch_size"]
@@ -401,6 +425,7 @@ def _assert_artifacts(
     for completed in (2, 4):
         checkpoint = output / "checkpoints" / f"step_{completed:06d}"
         state = _json(checkpoint / "state.json")
+        assert state["version"] == 2
         assert state["completed_steps"] == state["budget"]["steps"] == completed
         for key in FLOPS_FIELDS:
             assert state["budget"][key] == sum(row[key] for row in events[:completed])
@@ -410,22 +435,27 @@ def _assert_artifacts(
 
 
 @pytest.mark.torch
+@pytest.mark.parametrize("plan", ["persistent", "measure_then_persist"])
 def test_cpu_smoke_writes_artifacts_and_resumes_bit_exactly(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    plan: str,
 ) -> None:
     recipe = _validated_recipe()
     model = _local_model(tmp_path, monkeypatch, request)
+    plan_args = ("--set", f"loop.learner_plan={plan}")
     reference, resumed = tmp_path / "reference", tmp_path / "resumed"
-    _run_cli(model, reference)
-    _assert_artifacts(reference, recipe)
-    _run_cli(model, resumed, "--set", "budget.max_steps=2")
+    _run_cli(model, reference, *plan_args)
+    _assert_artifacts(reference, recipe, plan=plan)
+    _run_cli(model, resumed, *plan_args, "--set", "budget.max_steps=2")
     assert [row["step"] for row in _events(resumed)] == [0, 1]
     checkpoint = resumed / "checkpoints" / "step_000002"
     assert _json(checkpoint / "state.json")["completed_steps"] == 2
     assert not (resumed / "checkpoints" / "step_000004").exists()
     original_manifest = (resumed / "manifest.json").read_bytes()
-    _run_cli(model, resumed, "--resume", str(checkpoint))
-    _assert_artifacts(resumed, recipe)
+    _run_cli(model, resumed, *plan_args, "--resume", str(checkpoint))
+    _assert_artifacts(resumed, recipe, plan=plan)
     assert (resumed / "manifest.json").read_bytes() == original_manifest
     history = [
         json.loads(line)

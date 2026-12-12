@@ -123,3 +123,24 @@ frozen-generator weights, and bit-exact resume checks.
 See [FIDELITY](docs/FIDELITY.md) for planned upstream parity and deliberate
 framework deviations. See [DESIGN](docs/DESIGN.md), [LADDER](docs/LADDER.md), and
 [PROGRESS](docs/PROGRESS.md) for invariants, scope, and verification evidence.
+
+## Learner plans and grouped evaluation
+
+`loop.learner_plan` accepts `persistent` (default), `rollback`, or
+`measure_then_persist`. The last plan measures with a rollback probe, then
+trains without evaluation or hooks using a distinct deterministic seed. With
+`probe_steps: S`, it reports `learner_steps: 2S` and
+`persistent_learner_steps: S`. `loop.rollback_optimizer` chooses `carry`
+(default) or `fresh`; fresh probe AdamW state never changes persistent moments.
+Both settings must remain unchanged on resume. `ProbeMode` and `probe_mode`
+have been removed.
+
+Plugins request grouped evaluations through
+`GenerationSpec.evals: dict[str, EvalRequest]`. Each request holds nested ID
+tuples and may append the generated batch with `include_generated=True`.
+Learners return ordered `BatchLoss(loss_sum, n_tokens)` tuples per group;
+`.mean` is the token-weighted batch loss, and an empty group is `()`.
+Epiplexity sums the token-weighted group loss drops. `StepEvent` v2 records
+these groups plus `measure_learner_flops`, `update_learner_flops`, and
+`persistent_learner_steps`; combined FLOPs propagate unknown (`None`) values.
+Cache and checkpoint records use schema v2. The CPU smoke uses `persistent`.

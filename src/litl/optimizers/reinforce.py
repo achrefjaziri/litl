@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from litl.core.interfaces import (
     Capability,
+    EvalRequest,
     GenerationSpec,
     LoopContext,
     SignalResult,
@@ -107,7 +108,7 @@ class ReinforceOptimizer:
         return GenerationSpec(
             id=f"reinforce-{ctx.step}-{ctx.seed}",
             n=self._config.batch_size,
-            eval_example_ids=ids,
+            evals={"buffer": EvalRequest(batches=(ids,) if ids else ())},
         )
 
     def tell(

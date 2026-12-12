@@ -10,12 +10,12 @@ import random
 import re
 import shutil
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -35,11 +35,11 @@ from litl.core.interfaces import (
     GenerationResult,
     GenerationSpec,
     Learner,
+    LearnerPlan,
     LoopContext,
     Observer,
     Optimizer,
     ProbeArtifacts,
-    ProbeMode,
     Signal,
     Source,
     StepEvent,
@@ -142,9 +142,9 @@ class LoopDriver:
     The exact per-step sequence (step is zero-based) is:
         1. Build LoopContext with seed=recipe.loop.seed + step.
         2. Call optimizer.ask(ctx).
-        3. Resolve eval_example_ids and merge with fixed eval_batches["buffer"].
+        3. Resolve grouped evaluation requests, rejecting fixed-name collisions.
         4. Resolve generation cache, or source.generate then store.put_batch.
-        5. Request signal artifacts; train_step or probe according to loop.probe_mode.
+        5. Request signal artifacts; train_step or probe according to loop.learner_plan.
         6. Call signal.compute(artifacts, ctx).
         7. Call optimizer.tell(spec, generated_ids, signal).
         8. Resolve a directive into WeightUpdate and update a TrainableSource;
@@ -155,9 +155,11 @@ class LoopDriver:
 
     Generation cache hits require all IDs in the current store view and replay
     cached post-generation source control state when available. Deterministic
-    STATELESS probes may reuse artifacts; STATEFUL train_step calls always run and chain
-    trajectory_key. Successful source updates independently chain
-    source_trajectory_key, even with stateless probing. Both keys participate in
+    rollback probes may reuse artifacts; persistent updates always execute and
+    chain trajectory_key. Two-phase plans measure first, then persist without
+    evaluations or hooks, accounting for both sets of updates. Successful source
+    updates independently chain
+    source_trajectory_key, even with rollback probing. Both keys participate in
     generation configuration, preventing stale reuse across shared-cache runs.
 
     Cache keys and resume fingerprints resolve recipe params against runtime
@@ -201,7 +203,10 @@ class LoopDriver:
         budget: ComputeBudgetTracker,
         run_dir: Path,
         observers: Sequence[Observer] = (),
-        eval_batches: dict[str, tuple[Example, ...]] | None = None,
+        eval_batches: Mapping[
+            str, tuple[Example, ...] | tuple[tuple[Example, ...], ...]
+        ]
+        | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Bind driver-owned components, evaluation batches, and a seconds clock.
@@ -215,7 +220,22 @@ class LoopDriver:
         self.store, self.cache, self.budget = store, cache, budget
         self.run_dir = Path(run_dir)
         self.observers = tuple(observers)
-        self.eval_batches = dict(eval_batches) if eval_batches is not None else {}
+        self.eval_batches: dict[str, tuple[tuple[Example, ...], ...]] = {}
+        for name, batches in (eval_batches or {}).items():
+            if type(batches) is not tuple:
+                raise ValueError(f"Fixed evaluation {name!r} must contain tuples")
+            if all(isinstance(item, Example) for item in batches):
+                # Preserve the flat fixed-batch API while accepting grouped input.
+                flat = cast(tuple[Example, ...], batches)
+                self.eval_batches[name] = (flat,) if flat else ()
+            elif all(
+                type(batch) is tuple
+                and all(isinstance(item, Example) for item in batch)
+                for batch in batches
+            ):
+                self.eval_batches[name] = cast(tuple[tuple[Example, ...], ...], batches)
+            else:
+                raise ValueError(f"Fixed evaluation {name!r} requires Example batches")
         self.clock = clock
         self.trajectory_key: str | None = None
         self.source_trajectory_key: str | None = None
@@ -357,68 +377,85 @@ class LoopDriver:
         )
         return result, generated_ids
 
-    def _probe(
+    def _learner_config(
         self,
-        examples: tuple[Example, ...],
-        eval_batches: dict[str, tuple[Example, ...]],
-        seed: int,
+        eval_batches: dict[str, tuple[tuple[Example, ...], ...]],
         request: ArtifactRequest,
-    ) -> ProbeArtifacts:
-        batch_hash = _hash([asdict(example) for example in examples])
-        eval_hash = _hash(
-            {
-                name: [asdict(item) for item in batch]
-                for name, batch in eval_batches.items()
-            }
-        )
-        config = {
+    ) -> dict[str, Any]:
+        return {
+            "schema_version": 2,
             "learner": self._resolved_recipe().learner.model_dump(mode="json"),
             "steps": self.recipe.loop.probe_steps,
-            "mode": self.recipe.loop.probe_mode.value,
-            "eval_hash": eval_hash,
+            "learner_plan": self.recipe.loop.learner_plan.value,
+            "rollback_optimizer": self.recipe.loop.rollback_optimizer.value,
+            "eval_hash": _hash(
+                {
+                    name: [[asdict(item) for item in batch] for batch in batches]
+                    for name, batches in eval_batches.items()
+                }
+            ),
             "pre_eval_losses": request.pre_eval_losses,
             "post_eval_losses": request.post_eval_losses,
             "train_loss_curve": request.train_loss_curve,
         }
-        version = getattr(self.learner, "cache_version", "1")
-        if self.recipe.loop.probe_mode is ProbeMode.STATEFUL:
-            # Cached artifacts cannot substitute for a persistent weight transition.
-            artifacts = self.learner.train_step(
-                examples,
-                eval_batches=eval_batches,
-                steps=self.recipe.loop.probe_steps,
-                seed=seed,
-                request=request,
-            )
-            self.trajectory_key = chain_trajectory_key(
-                self.trajectory_key,
-                batch_hash=batch_hash,
-                learner_config_hash=_hash(config),
-                cache_version=version,
-                seed=seed,
-                hook_specs=request.hooks,
-            )
-            return artifacts
-        deterministic = getattr(self.learner, "is_deterministic", True)
-        key = make_cache_key(
-            component_type=self.recipe.learner.type,
-            cache_version=version,
-            canonical_config=config,
-            input_hashes=(batch_hash,),
+
+    def _persist(
+        self,
+        examples: tuple[Example, ...],
+        eval_batches: dict[str, tuple[tuple[Example, ...], ...]],
+        seed: int,
+        request: ArtifactRequest,
+    ) -> ProbeArtifacts:
+        artifacts = self.learner.train_step(
+            examples,
+            eval_batches=eval_batches,
+            request=request,
+            steps=self.recipe.loop.probe_steps,
+            seed=seed,
+        )
+        self.trajectory_key = chain_trajectory_key(
+            self.trajectory_key,
+            batch_hash=_hash([asdict(example) for example in examples]),
+            learner_config_hash=_hash(self._learner_config(eval_batches, request)),
+            cache_version=getattr(self.learner, "cache_version", "1"),
             seed=seed,
             hook_specs=request.hooks,
         )
-        cached = self.cache.get_probe(key, is_deterministic=deterministic)
-        if cached is not None:
-            return cached
+        return artifacts
+
+    def _probe(
+        self,
+        examples: tuple[Example, ...],
+        eval_batches: dict[str, tuple[tuple[Example, ...], ...]],
+        seed: int,
+        request: ArtifactRequest,
+    ) -> ProbeArtifacts:
+        if self.recipe.loop.learner_plan is LearnerPlan.PERSISTENT:
+            return self._persist(examples, eval_batches, seed, request)
+        cacheable = self.recipe.loop.learner_plan is LearnerPlan.ROLLBACK
+        deterministic = getattr(self.learner, "is_deterministic", True)
+        key = make_cache_key(
+            component_type=self.recipe.learner.type,
+            cache_version=getattr(self.learner, "cache_version", "1"),
+            canonical_config=self._learner_config(eval_batches, request),
+            input_hashes=(_hash([asdict(example) for example in examples]),),
+            seed=seed,
+            hook_specs=request.hooks,
+        )
+        if cacheable:
+            cached = self.cache.get_probe(key, is_deterministic=deterministic)
+            if cached is not None:
+                return cached
         artifacts = self.learner.probe(
             examples,
             eval_batches=eval_batches,
             steps=self.recipe.loop.probe_steps,
             seed=seed,
             request=request,
+            optimizer_init=self.recipe.loop.rollback_optimizer,
         )
-        self.cache.put_probe(key, artifacts, is_deterministic=deterministic)
+        if cacheable:
+            self.cache.put_probe(key, artifacts, is_deterministic=deterministic)
         return artifacts
 
     def _step(self, step: int) -> None:
@@ -426,13 +463,44 @@ class LoopDriver:
         seed = self.recipe.loop.seed + step
         ctx = LoopContext(step=step, seed=seed)
         spec = self.optimizer.ask(ctx)
+        collisions = self.eval_batches.keys() & spec.evals.keys()
+        if collisions:
+            raise ValueError(f"Evaluation group keys collide: {sorted(collisions)!r}")
         eval_batches = dict(self.eval_batches)
-        if spec.eval_example_ids:
-            buffer = self.store.get_by_ids(spec.eval_example_ids)
-            eval_batches["buffer"] = eval_batches.get("buffer", ()) + buffer
+        for name, evaluation in spec.evals.items():
+            eval_batches[name] = tuple(
+                self.store.get_by_ids(ids) for ids in evaluation.batches
+            )
         result, generated_ids = self._generate(spec, seed)
+        for name, evaluation in spec.evals.items():
+            if evaluation.include_generated:
+                eval_batches[name] += (result.examples,)
+        plan = self.recipe.loop.learner_plan
+        measure_seed = seed
+        if plan is LearnerPlan.MEASURE_THEN_PERSIST:
+            measure_seed = int(_hash((seed, "learner_measure"))[:16], 16)
         artifacts = self._probe(
-            result.examples, eval_batches, seed, self.signal.artifact_request()
+            result.examples, eval_batches, measure_seed, self.signal.artifact_request()
+        )
+        measure_flops = 0.0 if plan is LearnerPlan.PERSISTENT else artifacts.flops
+        update_flops = artifacts.flops if plan is LearnerPlan.PERSISTENT else 0.0
+        persistent_steps = (
+            artifacts.learner_steps if plan is LearnerPlan.PERSISTENT else 0
+        )
+        learner_steps = artifacts.learner_steps
+        if plan is LearnerPlan.MEASURE_THEN_PERSIST:
+            # Domain-separated deterministic 64-bit streams, guaranteed distinct.
+            update_seed = measure_seed ^ (1 << 63)
+            update_artifacts = self._persist(
+                result.examples, {}, update_seed, ArtifactRequest()
+            )
+            update_flops = update_artifacts.flops
+            persistent_steps = update_artifacts.learner_steps
+            learner_steps += update_artifacts.learner_steps
+        learner_flops = (
+            None
+            if measure_flops is None or update_flops is None
+            else measure_flops + update_flops
         )
         signal = self.signal.compute(artifacts, ctx)
         directive = self.optimizer.tell(spec, generated_ids, signal)
@@ -478,9 +546,9 @@ class LoopDriver:
         self.budget.record_step(
             source_gen_flops=result.flops,
             source_train_flops=update_result.flops,
-            learner_flops=artifacts.flops,
+            learner_flops=learner_flops,
             generated_tokens=result.generated_tokens,
-            learner_steps=artifacts.learner_steps,
+            learner_steps=learner_steps,
             step_wall_clock_seconds=elapsed,
         )
         event = StepEvent(
@@ -490,10 +558,13 @@ class LoopDriver:
             generated_ids=generated_ids,
             source_gen_flops=result.flops,
             source_train_flops=update_result.flops,
-            learner_flops=artifacts.flops,
+            learner_flops=learner_flops,
             generated_tokens=result.generated_tokens,
-            learner_steps=artifacts.learner_steps,
+            learner_steps=learner_steps,
             wall_clock_seconds=elapsed,
+            measure_learner_flops=measure_flops,
+            update_learner_flops=update_flops,
+            persistent_learner_steps=persistent_steps,
             conditioning=spec.conditioning,
             pre_eval_losses=artifacts.pre_eval_losses,
             post_eval_losses=artifacts.post_eval_losses,
@@ -524,7 +595,7 @@ class LoopDriver:
                 shutil.rmtree(staging)
             staging.mkdir()
             state = {
-                "version": 1,
+                "version": 2,
                 "recipe_fingerprint": resolved.resume_fingerprint(),
                 "recipe_canonical_hash": resolved.canonical_hash(),
                 "completed_steps": self.budget.steps,
@@ -574,9 +645,9 @@ class LoopDriver:
         try:
             state = json.loads((checkpoint / "state.json").read_text())
             if type(state) is not dict or type(state.get("version")) is not int:
-                raise ValueError("Loop checkpoint requires version=1")
-            if state["version"] != 1:
-                raise ValueError("Loop checkpoint requires version=1")
+                raise ValueError("Loop checkpoint requires version=2")
+            if state["version"] != 2:
+                raise ValueError("Loop checkpoint requires version=2")
             _json_text(state)  # Reject non-standard NaN/Infinity JSON constants.
             completed = state["completed_steps"]
             if type(completed) is not int or completed < 0:

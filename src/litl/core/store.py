@@ -26,7 +26,13 @@ from uuid import uuid4
 
 import numpy as np
 
-from litl.core.interfaces import Example, Provenance, SamplingParams
+from litl.core.interfaces import (
+    BatchLoss,
+    EvalRequest,
+    Example,
+    Provenance,
+    SamplingParams,
+)
 
 __all__ = [
     "ExampleStore",
@@ -99,6 +105,18 @@ def _encode_plain(value: Any, *, canonical: bool) -> Any:
             "type": "complex",
             "bits": struct.pack(">dd", value.real, value.imag).hex(),
         }
+    if type(value) is BatchLoss:
+        return {
+            "type": "batch_loss",
+            "loss_sum": _encode_plain(value.loss_sum, canonical=canonical),
+            "n_tokens": value.n_tokens,
+        }
+    if type(value) is EvalRequest:
+        return {
+            "type": "eval_request",
+            "batches": _encode_plain(value.batches, canonical=canonical),
+            "include_generated": value.include_generated,
+        }
     if isinstance(value, Enum):
         cls = type(value)
         if cls.__module__ == "__main__":
@@ -162,6 +180,10 @@ def _decode_plain(value: Any) -> Any:
     if type(value) is not dict or "type" not in value:
         raise ValueError("Invalid tagged plain-value JSON")
     kind = value["type"]
+    if kind == "batch_loss":
+        return BatchLoss(_decode_plain(value["loss_sum"]), value["n_tokens"])
+    if kind == "eval_request":
+        return EvalRequest(_decode_plain(value["batches"]), value["include_generated"])
     if kind == "float":
         return struct.unpack(">d", bytes.fromhex(value["bits"]))[0]
     if kind == "complex":
@@ -216,7 +238,8 @@ def dumps_plain(value: Any, *, canonical: bool = False) -> str:
 
     Preserves Python float/complex bits and NumPy scalar/array dtype, shape, and
     raw bytes, including non-finite bit patterns. Supports plain containers,
-    Path, bytes, and named Enum members defined in importable modules, not __main__.
+    Path, bytes, BatchLoss, EvalRequest, and named Enum members defined in
+    importable modules, not __main__.
     Persisted values must round-trip through dumps_plain/loads_plain: convert
     Pydantic models to plain containers and avoid object-containing dtypes in both
     NumPy arrays and scalars. User dictionaries cannot collide with codec tags.

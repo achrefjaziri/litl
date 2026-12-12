@@ -14,7 +14,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from litl.core.errors import CapabilityMismatchError, RecipeValidationError
-from litl.core.interfaces import Capability, ProbeMode
+from litl.core.interfaces import Capability, LearnerPlan, RollbackOptimizerInit
 from litl.core.registry import PluginRegistry, SlotKind, default_registry
 
 __all__ = [
@@ -105,7 +105,7 @@ class LoopConfig(BaseModel):
 
     Steps are zero-based; intervals trigger on completed steps (step + 1).
     sample_log_every=None disables sample logging. seed anchors per-step seeds.
-    probe_mode selects train_step (STATEFUL, the default) or probe (STATELESS)
+    learner_plan selects persistent updates, rollback, or measurement then persistence
     and participates in recipe hashes and resume compatibility.
     Generation batch size belongs to the optimizer's configuration.
 
@@ -116,7 +116,8 @@ class LoopConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     probe_steps: int = Field(default=1, gt=0)
-    probe_mode: ProbeMode = ProbeMode.STATEFUL
+    learner_plan: LearnerPlan = LearnerPlan.PERSISTENT
+    rollback_optimizer: RollbackOptimizerInit = RollbackOptimizerInit.CARRY
     checkpoint_every: int = Field(default=50, gt=0)
     sample_log_every: int | None = Field(default=None, gt=0)
     seed: int = 42
@@ -174,8 +175,9 @@ class RecipeConfig(BaseModel):
         """Hash the canonical recipe excluding only stopping-budget bounds.
 
         Resolve plugin defaults before fingerprinting. Budget changes may resume
-        an existing trajectory; seed, probe_mode, slot, or plugin-parameter
-        changes require a new run. All other fields remain part of its identity.
+        an existing trajectory; seed, learner_plan, rollback_optimizer, slot,
+        or plugin-parameter changes require a new run. All other fields remain
+        part of its identity.
         """
         canonical = json.dumps(
             self.model_dump(mode="json", exclude={"budget"}),
@@ -255,7 +257,7 @@ def validate_recipe(
 ) -> ValidatedRecipe:
     """Validate parameter schemas and class metadata without instantiating plugins.
 
-    Checks required capability subsets and optional requires_stateful_probe.
+    Checks required capability subsets independently of learner persistence.
     Rejects non-finite floats recursively in the recipe and validated plugin
     parameters, including defaults, before any run directory or manifest write.
     Registry discovery can import plugin classes; it does not construct them.
@@ -312,14 +314,6 @@ def validate_recipe(
         raise CapabilityMismatchError(
             f"Optimizer {recipe.optimizer.type!r} requires capabilities missing "
             f"from source {recipe.source.type!r}: {missing}"
-        )
-    if (
-        getattr(signal_cls, "requires_stateful_probe", False)
-        and recipe.loop.probe_mode is not ProbeMode.STATEFUL
-    ):
-        raise RecipeValidationError(
-            f"Signal {recipe.signal.type!r} requires loop.probe_mode='stateful', "
-            f"got {recipe.loop.probe_mode.value!r}"
         )
     return ValidatedRecipe(
         recipe=recipe,

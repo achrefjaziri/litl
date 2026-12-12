@@ -33,7 +33,7 @@ optimizer:
     nobuffer: false
 loop:
   probe_steps: 2
-  probe_mode: stateful
+  learner_plan: persistent
   seed: 42
   checkpoint_every: 2
   sample_log_every: 1

@@ -314,13 +314,13 @@ def _probe(
     steps: int = 2,
     seed: int = 17,
     verb: str = "probe",
-) -> ProbeArtifacts:
+) -> Any:
     examples = _batch() if batch is None else batch
     operation = getattr(learner, verb, None)
     assert callable(operation), f"Learner must expose {verb}()"
     result = operation(
         examples,
-        eval_batches={"batch": examples},
+        eval_batches={"batch": (examples,)},
         steps=steps,
         seed=seed,
         request=ArtifactRequest(
@@ -654,8 +654,12 @@ def test_evaluate_and_train_step_use_exact_token_sum_and_per_example_loss(
     original = deepcopy(batch)
     result = _probe(harness.learner, batch, verb="train_step")
     after, _ = _manual_loss(harness.model, batch)
-    assert result.pre_eval_losses == pytest.approx({"batch": before}, abs=1e-5, rel=0)
-    assert result.post_eval_losses == pytest.approx({"batch": after}, abs=1e-5, rel=0)
+    assert result.pre_eval_losses["batch"][0].mean == pytest.approx(
+        before, abs=1e-5, rel=0
+    )
+    assert result.post_eval_losses["batch"][0].mean == pytest.approx(
+        after, abs=1e-5, rel=0
+    )
     assert result.train_loss_curve[0] == pytest.approx(before, abs=1e-5, rel=0)
     assert len(result.train_loss_curve) == result.learner_steps == 2
     assert all(math.isfinite(x) for x in result.train_loss_curve)
@@ -699,7 +703,7 @@ def test_flops_count_nonpadding_input_tokens(
     result = operation(
         batch,
         # Two differently sized eval batches catch counting training tokens here.
-        eval_batches={"short": batch[:1], "all": batch},
+        eval_batches={"short": (batch[:1],), "all": (batch,)},
         steps=3,
         seed=17,
         request=ArtifactRequest(
@@ -1226,11 +1230,12 @@ def test_invalid_examples_fail_before_mutation(
     _probe(harness.learner, verb="train_step")
     bad = (_batch()[0], replace(_batch()[1], payload=payload))
     before, rng = harness.state(), _rng()
-    for action in (
+    actions: tuple[Callable[[], Any], ...] = (
         lambda: harness.learner.evaluate(bad),
         lambda: _probe(harness.learner, bad),
         lambda: _probe(harness.learner, bad, verb="train_step"),
-    ):
+    )
+    for action in actions:
         with pytest.raises((ValueError, TypeError)) as caught:
             action()
         assert str(caught.value).strip()
@@ -1261,8 +1266,8 @@ class TestHFContracts(LearnerContractTests):
     def make_probe_examples(self) -> tuple[Example, ...]:
         return _batch()
 
-    def make_eval_batches(self) -> dict[str, tuple[Example, ...]]:
-        return {"batch": _batch()}
+    def make_eval_batches(self) -> dict[str, Any]:
+        return {"batch": (_batch(),)}
 
     def make_isolation_hook(self) -> HookSpec:
         return _hutchinson()
@@ -1321,8 +1326,8 @@ def test_two_step_hf_source_to_learner_interop(
         assert all(
             math.isfinite(value)
             for value in (
-                *result.pre_eval_losses.values(),
-                *result.post_eval_losses.values(),
+                *(b.mean for group in result.pre_eval_losses.values() for b in group),
+                *(b.mean for group in result.post_eval_losses.values() for b in group),
                 *result.train_loss_curve,
                 evaluation.loss,
             )
@@ -1418,17 +1423,17 @@ def test_fresh_process_is_lazy_with_registered_hf_learner(
             registry = PluginRegistry()
             for kind in (SlotKind.SOURCE, SlotKind.SIGNAL, SlotKind.OPTIMIZER):
                 registry.register(kind, "schema-only", SchemaOnly)
-            for mode in ("stateless", "stateful"):
+            for plan in ("rollback", "persistent", "measure_then_persist"):
                 configured = recipe.model_copy(update={
                     "loop": type(recipe.loop).model_validate({
-                        **recipe.loop.model_dump(), "probe_mode": mode,
+                        **recipe.loop.model_dump(), "learner_plan": plan,
                     }),
                 })
                 validated = validate_recipe(configured, registry)
                 assert isinstance(validated.learner_params, hf.HFLearnerConfig)
                 resolved = validated.resolved_recipe().learner.params
                 assert "mode" not in resolved
-                assert validated.resolved_recipe().loop.probe_mode.value == mode
+                assert validated.resolved_recipe().loop.learner_plan.value == plan
                 assert "inner_steps" not in resolved
                 assert resolved["eval_micro_batch"] == 32 and "lr" in resolved
         """)
@@ -1696,3 +1701,267 @@ def test_causal_loss_omits_final_position_and_reuses_logits_storage(
             "Cross entropy must consume a view of logits, "
             "without a vocabulary-sized gather/copy"
         )
+
+
+def _manual_batch_loss(model: Any, batch: tuple[Example, ...]) -> tuple[float, int]:
+    """Independent padded causal CE oracle, retaining the exact sum and target count."""
+    torch = _backend("torch")
+    rows = [list(ex.payload["token_ids"]) for ex in batch]
+    width = max(map(len, rows))
+    ids = torch.tensor([row + [0] * (width - len(row)) for row in rows])
+    attention = ids.ne(0).long()
+    valid = attention[:, :-1].bool() & attention[:, 1:].bool()
+    targets = ids[:, 1:].masked_fill(~valid, -100)
+    modes = tuple((module, module.training) for module in model.modules())
+    try:
+        model.eval()
+        with torch.no_grad():
+            logits = model(
+                input_ids=ids[:, :-1], attention_mask=attention[:, :-1], use_cache=False
+            ).logits
+            losses = torch.nn.functional.cross_entropy(
+                logits.reshape(-1, logits.shape[-1]),
+                targets.reshape(-1),
+                ignore_index=-100,
+                reduction="none",
+            ).reshape_as(targets)
+            return float(losses.sum(dim=1, dtype=torch.float64).sum()), int(valid.sum())
+    finally:
+        for module, training in modes:
+            module.training = training
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("verb", VERBS)
+def test_grouped_batch_losses_preserve_exact_sums_counts_and_order(
+    learner_factory: Callable[..., LearnerHarness],
+    verb: str,
+) -> None:
+    batch_loss = importlib.import_module("litl.core.interfaces").BatchLoss
+    harness = learner_factory(eval_micro_batch=None)
+    batch = _variable_length_eval_batch()
+    groups = {"ordered": (batch[2:], batch[:1], batch[1:3]), "buffer": ()}
+    original = deepcopy(groups)
+    before_state = harness.state()
+    expected_pre = tuple(
+        _manual_batch_loss(harness.model, group) for group in groups["ordered"]
+    )
+    # Observe the post-update model even when probe restores it before returning.
+    expected_post: list[tuple[float, int]] = []
+
+    # A second identical learner supplies the persistent post-update oracle.
+    oracle = learner_factory(eval_micro_batch=None)
+    oracle.learner.train_step(
+        batch, eval_batches={}, request=ArtifactRequest(), steps=2, seed=37
+    )
+    expected_post.extend(
+        _manual_batch_loss(oracle.model, group) for group in groups["ordered"]
+    )
+    result = getattr(harness.learner, verb)(
+        batch,
+        eval_batches=groups,
+        request=ArtifactRequest(pre_eval_losses=True, post_eval_losses=True),
+        steps=2,
+        seed=37,
+    )
+    for mapping, expected in (
+        (result.pre_eval_losses, expected_pre),
+        (result.post_eval_losses, expected_post),
+    ):
+        assert set(mapping) == {"ordered", "buffer"}
+        assert mapping["buffer"] == ()
+        assert type(mapping["ordered"]) is tuple
+        assert all(isinstance(loss, batch_loss) for loss in mapping["ordered"])
+        assert tuple(
+            (loss.loss_sum, loss.n_tokens) for loss in mapping["ordered"]
+        ) == tuple(expected)
+    parameters = sum(p.numel() for p in harness.model.parameters())
+    tokens = sum(
+        sum(token != 0 for token in ex.payload["token_ids"])
+        for group in groups["ordered"]
+        for ex in group
+    )
+    assert result.eval_flops == 2 * estimate_forward_flops(parameters, tokens)
+    assert groups == original
+    if verb == "probe":
+        assert harness.state() == before_state
+    else:
+        assert _bits(harness.model.state_dict()) == _bits(oracle.model.state_dict())
+    _assert_plain(asdict(result))
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("verb", VERBS)
+def test_present_empty_eval_group_has_zero_eval_flops(
+    learner_factory: Callable[..., LearnerHarness],
+    verb: str,
+) -> None:
+    harness = learner_factory()
+    result = getattr(harness.learner, verb)(
+        _batch(),
+        eval_batches={"buffer": ()},
+        request=ArtifactRequest(pre_eval_losses=True, post_eval_losses=True),
+        steps=1,
+        seed=17,
+    )
+    assert result.pre_eval_losses == result.post_eval_losses == {"buffer": ()}
+    assert result.eval_flops == 0.0
+    assert result.flops == result.train_flops > 0.0
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("fail", [False, True])
+def test_fresh_probe_never_copies_or_mutates_persistent_adamw_and_restores_state(
+    learner_factory: Callable[..., LearnerHarness],
+    hf_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    fail: bool,
+) -> None:
+    initialization = importlib.import_module(
+        "litl.core.interfaces"
+    ).RollbackOptimizerInit
+    torch = _backend("torch")
+    harness = learner_factory(lr=0.01)
+    learner, model = harness.learner, harness.model
+    learner.train_step(
+        _batch(), eval_batches={}, request=ArtifactRequest(), steps=3, seed=17
+    )
+    persistent = learner._optimizer
+    assert persistent is harness.optimizer
+    assert persistent.state and all(
+        float(state["step"]) == 3.0 for state in persistent.state.values()
+    )
+    assert any(
+        torch.count_nonzero(state["exp_avg"]).item()
+        for state in persistent.state.values()
+    )
+    model.register_buffer("rollback_test", torch.tensor([7.0]))
+    for parameter in model.parameters():
+        parameter.grad = torch.full_like(parameter, 0.125)
+    model.train()
+    next(iter(model.modules())).training = False
+    before, rng_before = harness.state(), _rng()
+    persistent_bits = _bits(persistent.state_dict())
+    state_refs = {
+        id(value) for state in persistent.state.values() for value in state.values()
+    }
+    param_refs = {id(p) for p in model.parameters()}
+    created: list[Any] = []
+    stepped: list[Any] = []
+    copy_original = hf_module.deepcopy
+    init_original, step_original = torch.optim.AdamW.__init__, torch.optim.AdamW.step
+
+    def guarded_copy(value: Any, *args: Any, **kwargs: Any) -> Any:
+        def contains_moments(item: Any) -> bool:
+            if item is persistent or id(item) in state_refs:
+                return True
+            if isinstance(item, dict):
+                return any(contains_moments(v) for v in item.values())
+            if isinstance(item, (list, tuple)):
+                return any(contains_moments(v) for v in item)
+            return False
+
+        assert not contains_moments(value), (
+            "fresh probe deepcopied persistent AdamW state"
+        )
+        return copy_original(value, *args, **kwargs)
+
+    def initialize(optimizer: Any, *args: Any, **kwargs: Any) -> None:
+        init_original(optimizer, *args, **kwargs)
+        assert not optimizer.state
+        assert {
+            id(p) for group in optimizer.param_groups for p in group["params"]
+        } == param_refs
+        created.append(optimizer)
+
+    def step(optimizer: Any, *args: Any, **kwargs: Any) -> Any:
+        assert optimizer is not persistent
+        stepped.append(optimizer)
+        return step_original(optimizer, *args, **kwargs)
+
+    def mutate_buffer(*args: Any) -> None:
+        model.rollback_test.add_(1.0)
+
+    handle = model.register_forward_pre_hook(mutate_buffer)
+    monkeypatch.setattr(hf_module, "deepcopy", guarded_copy)
+    monkeypatch.setattr(torch.optim.AdamW, "__init__", initialize)
+    monkeypatch.setattr(torch.optim.AdamW, "step", step)
+    try:
+        kwargs = dict(
+            eval_batches={"batch": (_batch(),)},
+            steps=2,
+            seed=29,
+            optimizer_init=initialization.FRESH,
+            request=ArtifactRequest(
+                pre_eval_losses=True,
+                post_eval_losses=True,
+                hooks=(_rogue("exception"),) if fail else (),
+            ),
+        )
+        if fail:
+            with pytest.raises(RuntimeError, match="deliberate hook failure"):
+                learner.probe(_batch(), **kwargs)
+        else:
+            result = learner.probe(_batch(), **kwargs)
+            assert result.post_eval_losses["batch"]
+    finally:
+        handle.remove()
+    assert len(created) == 1 and stepped
+    assert all(optimizer is created[0] for optimizer in stepped)
+    assert len(stepped) == (1 if fail else 2)
+    assert learner._optimizer is persistent
+    assert _bits(persistent.state_dict()) == persistent_bits
+    assert {
+        id(value) for state in persistent.state.values() for value in state.values()
+    } == state_refs
+    assert (
+        _bits(
+            (
+                model.state_dict(),
+                persistent.state_dict(),
+                _gradients(model),
+                tuple(m.training for m in model.modules()),
+                learner.state_dict(),
+            )
+        )
+        == before
+    )
+    assert _rng() == rng_before
+    assert _handles(model) == 0
+
+
+@pytest.mark.torch
+def test_fresh_and_carry_have_different_post_losses_after_persistent_moments(
+    learner_factory: Callable[..., LearnerHarness],
+) -> None:
+    initialization = importlib.import_module(
+        "litl.core.interfaces"
+    ).RollbackOptimizerInit
+    harness = learner_factory(lr=0.01)
+    learner = harness.learner
+    learner.train_step(
+        _batch(), eval_batches={}, request=ArtifactRequest(), steps=4, seed=17
+    )
+    before = harness.state()
+    batch = tuple(
+        replace(ex, payload={"token_ids": list(reversed(ex.payload["token_ids"]))})
+        for ex in _batch()
+    )
+    kwargs = dict(
+        eval_batches={"batch": (batch,)},
+        request=ArtifactRequest(pre_eval_losses=True, post_eval_losses=True),
+        steps=2,
+        seed=71,
+    )
+    carry = learner.probe(batch, optimizer_init=initialization.CARRY, **kwargs)
+    assert harness.state() == before
+    fresh = learner.probe(batch, optimizer_init=initialization.FRESH, **kwargs)
+    assert harness.state() == before
+    assert carry.pre_eval_losses == fresh.pre_eval_losses
+    assert (
+        abs(
+            carry.post_eval_losses["batch"][0].mean
+            - fresh.post_eval_losses["batch"][0].mean
+        )
+        > 1e-6
+    )

@@ -17,11 +17,15 @@ import numpy as np
 import pytest
 
 from litl.core.interfaces import (
+    BatchLoss,
     Capability,
+    EvalRequest,
     Example,
     HookSpec,
+    LearnerPlan,
     ProbeArtifacts,
     Provenance,
+    RollbackOptimizerInit,
     SamplingParams,
 )
 
@@ -110,8 +114,14 @@ def _example(example_id: str, *, sampled: bool = True) -> Example:
 
 def _probe(flops: float | None = None) -> ProbeArtifacts:
     return ProbeArtifacts(
-        pre_eval_losses={"eval-a": 2.5, "eval-b": 3.75},
-        post_eval_losses={"eval-a": 1.5, "eval-b": 2.25},
+        pre_eval_losses={
+            "eval-a": (BatchLoss(5.0, 2),),
+            "eval-b": (BatchLoss(15.0, 4),),
+        },
+        post_eval_losses={
+            "eval-a": (BatchLoss(3.0, 2),),
+            "eval-b": (BatchLoss(9.0, 4),),
+        },
         train_loss_curve=(4.0, 3.0, 2.0),
         hook_results={
             "spectrum": np.array([[1.25, -0.0], [3.5, 4.5]], dtype=np.float32),
@@ -698,7 +708,12 @@ def test_lru_promotes_access_and_evicts_oldest_under_cap(
     value = (
         cache_module.CachedGeneration(("reference",), 3, None, metrics)
         if kind == "generation"
-        else replace(_probe(), pre_eval_losses=metrics)
+        else replace(
+            _probe(),
+            pre_eval_losses={
+                key: (BatchLoss(value, 1),) for key, value in metrics.items()
+            },
+        )
     )
     calibration = cache_module.ContentAddressedCache(tmp_path / "calibration")
     for key in ("a", "b"):
@@ -923,3 +938,36 @@ def test_numpy_scalar_codec_rejects_object_containing_dtype() -> None:
     )
     with pytest.raises(TypeError, match="Object-containing"):
         store_module.loads_plain(json.dumps(encoded))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        BatchLoss(-0.0, 7),
+        EvalRequest((("b", "a"), ("c",)), include_generated=True),
+        EvalRequest(),
+        *LearnerPlan,
+        *RollbackOptimizerInit,
+    ],
+)
+def test_core_v2_values_round_trip_in_codec_and_cache(
+    tmp_path: Path, value: object
+) -> None:
+    from litl.core.cache import ContentAddressedCache
+    from litl.core.store import dumps_plain, loads_plain
+
+    _assert_plain_equal(loads_plain(dumps_plain(value)), value)
+    artifacts = replace(_probe(), hook_results={"contract": value})
+    cache = ContentAddressedCache(tmp_path)
+    cache.put_probe("v2", artifacts)
+    assert json.loads((tmp_path / "index.json").read_text())["version"] == 2
+    reopened = ContentAddressedCache(tmp_path)
+    _assert_plain_equal(reopened.get_probe("v2"), artifacts)
+
+
+def test_cache_rejects_v1_record_index(tmp_path: Path) -> None:
+    from litl.core.cache import ContentAddressedCache
+
+    (tmp_path / "index.json").write_text(json.dumps({"version": 1, "entries": []}))
+    with pytest.raises(ValueError, match="version=2"):
+        ContentAddressedCache(tmp_path)

@@ -13,7 +13,7 @@ import textwrap
 from importlib import metadata
 from pathlib import Path
 from types import ModuleType
-from typing import Any, ClassVar, Literal, get_type_hints
+from typing import Any, Literal, get_type_hints
 
 import pytest
 import yaml
@@ -24,7 +24,7 @@ from litl.core.errors import (
     PluginNotFoundError,
     RecipeValidationError,
 )
-from litl.core.interfaces import Capability, ProbeMode
+from litl.core.interfaces import Capability
 from litl.core.registry import PluginRegistry, SlotKind, default_registry
 
 
@@ -216,7 +216,8 @@ def test_model_defaults_and_independent_mutable_defaults(
     loop = config.LoopConfig()
     assert loop.model_dump() == {
         "probe_steps": 1,
-        "probe_mode": ProbeMode.STATEFUL,
+        "learner_plan": "persistent",
+        "rollback_optimizer": "carry",
         "checkpoint_every": 50,
         "sample_log_every": None,
         "seed": 42,
@@ -555,37 +556,20 @@ def test_capability_compatibility_is_subset_not_rank_or_overlap(
             config.validate_recipe(recipe, registry)
 
 
-@pytest.mark.parametrize("requires_stateful", [None, False, True])
-@pytest.mark.parametrize("mode", [ProbeMode.STATELESS, ProbeMode.STATEFUL])
-def test_stateful_probe_requirement_defaults_to_false_when_absent(
+@pytest.mark.parametrize("plan", ["rollback", "persistent", "measure_then_persist"])
+def test_epiplexity_accepts_all_learner_plans(
     registry: PluginRegistry,
     recipe_data: dict[str, Any],
-    requires_stateful: bool | None,
-    mode: ProbeMode,
+    plan: str,
 ) -> None:
-    config = _config()
+    from litl.signals.epiplexity import EpiplexitySignal
 
-    assert not hasattr(LearnerPlugin, "mode")
-    recipe_data["loop"]["probe_mode"] = mode.value
-    signal: type[SignalPlugin] = SignalPlugin
-    if requires_stateful is None:
-        assert not hasattr(signal, "requires_stateful_probe")
-    else:
-
-        class ExplicitSignal(SignalPlugin):
-            requires_stateful_probe: ClassVar[bool]
-
-        ExplicitSignal.requires_stateful_probe = requires_stateful
-        signal = ExplicitSignal
-    registry.register(SlotKind.SIGNAL, "signal", signal, override=True)
-    recipe = config.RecipeConfig.model_validate(recipe_data)
-    if requires_stateful and mode != ProbeMode.STATEFUL:
-        with pytest.raises(RecipeValidationError, match="stateful|probe_mode"):
-            config.validate_recipe(recipe, registry=registry)
-    else:
-        assert isinstance(
-            config.validate_recipe(recipe, registry), config.ValidatedRecipe
-        )
+    registry.register(SlotKind.SIGNAL, "epiplexity", EpiplexitySignal)
+    recipe_data["signal"] = {"type": "epiplexity"}
+    recipe_data["loop"]["learner_plan"] = plan
+    recipe = _config().RecipeConfig.model_validate(recipe_data)
+    validated = _config().validate_recipe(recipe, registry)
+    assert validated.recipe.loop.learner_plan.value == plan
 
 
 def test_canonical_hash_is_deterministic_for_yaml_and_nested_dict_key_order(
@@ -792,7 +776,7 @@ def test_load_recipe_enforces_slot_validation(
     )
 
 
-@pytest.mark.parametrize("mismatch", ["capabilities", "statefulness"])
+@pytest.mark.parametrize("mismatch", ["capabilities", "invalid_plan"])
 def test_load_recipe_enforces_slot_compatibility(
     tmp_path: Path,
     registry: PluginRegistry,
@@ -809,12 +793,7 @@ def test_load_recipe_enforces_slot_compatibility(
         registry.register(SlotKind.SOURCE, "source", TrainableOnlySource, override=True)
         expected_error = CapabilityMismatchError
     else:
-
-        class StatefulSignal(SignalPlugin):
-            requires_stateful_probe = True
-
-        registry.register(SlotKind.SIGNAL, "signal", StatefulSignal, override=True)
-        recipe_data["loop"]["probe_mode"] = "stateless"
+        recipe_data["loop"]["learner_plan"] = "invalid"
         expected_error = RecipeValidationError
     with pytest.raises(expected_error):
         config.load_recipe(_write_yaml(tmp_path, recipe_data), registry=registry)
@@ -997,7 +976,8 @@ def test_resume_fingerprint_is_canonical_and_excludes_only_budget(
     assert extension.canonical_hash() != recipe.canonical_hash()
     for path, value in (
         (("loop", "seed"), 73),
-        (("loop", "probe_mode"), "stateless"),
+        (("loop", "learner_plan"), "rollback"),
+        (("loop", "rollback_optimizer"), "fresh"),
         (("source", "type"), "different"),
         (("learner", "params", "width"), 32),
         (("trainer",), None),
@@ -1012,36 +992,62 @@ def test_resume_fingerprint_is_canonical_and_excludes_only_budget(
         )
 
 
-@pytest.mark.parametrize("mode", list(ProbeMode))
-def test_loop_probe_mode_is_typed_serialized_and_overridable(
+@pytest.mark.parametrize(
+    "field,enum_name,default,values",
+    [
+        (
+            "learner_plan",
+            "LearnerPlan",
+            "persistent",
+            ("rollback", "persistent", "measure_then_persist"),
+        ),
+        ("rollback_optimizer", "RollbackOptimizerInit", "carry", ("carry", "fresh")),
+    ],
+)
+def test_loop_plan_fields_are_typed_serialized_hashed_and_overridable(
     tmp_path: Path,
     registry: PluginRegistry,
     recipe_data: dict[str, Any],
-    mode: ProbeMode,
+    field: str,
+    enum_name: str,
+    default: str,
+    values: tuple[str, ...],
 ) -> None:
     config = _config()
-    assert get_type_hints(config.LoopConfig).get("probe_mode") is ProbeMode
-    default = config.LoopConfig()
-    assert default.probe_mode is ProbeMode.STATEFUL
-    parsed = config.LoopConfig.model_validate({"probe_mode": mode.value})
-    assert parsed.probe_mode is mode
-    assert parsed.model_dump(mode="json")["probe_mode"] == mode.value
-    loaded = config.load_recipe(
-        _write_yaml(tmp_path, recipe_data),
-        overrides=[f"loop.probe_mode={mode.value}"],
-        registry=registry,
-    )
-    assert loaded.recipe.loop.probe_mode is mode
-    assert loaded.resolved_recipe().loop.probe_mode is mode
+    enum_type = getattr(importlib.import_module("litl.core.interfaces"), enum_name)
+    assert get_type_hints(config.LoopConfig)[field] is enum_type
+    assert getattr(config.LoopConfig(), field) is enum_type(default)
+    hashes, fingerprints = set(), set()
+    for value in values:
+        parsed = config.LoopConfig.model_validate({field: value})
+        assert getattr(parsed, field) is enum_type(value)
+        assert parsed.model_dump(mode="json")[field] == value
+        loaded = config.load_recipe(
+            _write_yaml(tmp_path, recipe_data),
+            overrides=[f"loop.{field}={value}"],
+            registry=registry,
+        )
+        assert getattr(loaded.recipe.loop, field) is enum_type(value)
+        resolved = loaded.resolved_recipe()
+        assert getattr(resolved.loop, field) is enum_type(value)
+        hashes.add(resolved.canonical_hash())
+        fingerprints.add(resolved.resume_fingerprint())
+    assert len(hashes) == len(fingerprints) == len(values)
 
 
+@pytest.mark.parametrize("field", ["learner_plan", "rollback_optimizer"])
 @pytest.mark.parametrize("value", [None, "other", "STATEFUL", True, 1, []])
-def test_loop_rejects_invalid_probe_mode(value: Any) -> None:
+def test_loop_rejects_invalid_plan_enums(field: str, value: Any) -> None:
     with pytest.raises(ValidationError) as caught:
-        _config().LoopConfig.model_validate({"probe_mode": value})
-    # Reject the value as an enum, not because the new field is still missing.
-    assert caught.value.errors()[0]["loc"] == ("probe_mode",)
+        _config().LoopConfig.model_validate({field: value})
+    assert caught.value.errors()[0]["loc"] == (field,)
     assert caught.value.errors()[0]["type"] != "extra_forbidden"
+
+
+@pytest.mark.parametrize("value", ["stateful", "stateless"])
+def test_loop_rejects_removed_probe_mode(value: str) -> None:
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        _config().LoopConfig.model_validate({"probe_mode": value})
 
 
 @pytest.mark.parametrize("mode", ["stateful", "stateless"])
@@ -1063,17 +1069,17 @@ def test_hf_recipe_rejects_removed_learner_mode(
     assert isinstance(caught.value.__cause__, ValidationError)
 
 
-def test_default_stateful_loop_accepts_stateful_signal_without_learner_metadata(
+def test_default_persistent_loop_accepts_epiplexity_without_learner_metadata(
     registry: PluginRegistry,
     recipe_data: dict[str, Any],
 ) -> None:
-    class StatefulSignal(SignalPlugin):
-        requires_stateful_probe = True
+    from litl.signals.epiplexity import EpiplexitySignal
 
-    registry.register(SlotKind.SIGNAL, "signal", StatefulSignal, override=True)
+    registry.register(SlotKind.SIGNAL, "signal", EpiplexitySignal, override=True)
+    recipe_data["signal"]["params"] = {}
     assert not hasattr(LearnerPlugin, "mode")
     validated = _config().validate_recipe(
         _config().RecipeConfig.model_validate(recipe_data),
         registry,
     )
-    assert validated.recipe.loop.probe_mode is ProbeMode.STATEFUL
+    assert validated.recipe.loop.learner_plan.value == "persistent"

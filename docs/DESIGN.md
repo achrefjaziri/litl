@@ -10,9 +10,9 @@ A declarative YAML **Recipe** composes six primary slots (`Source`, `Learner`, `
 
 * **Loop ownership:** `LoopDriver` is the sole owner of `Source`, `Learner`, `ExampleStore`, `ContentAddressedCache`, `ComputeBudgetTracker`, and `Observer`s.
 1. `spec = optimizer.ask(ctx)`
-2. Driver resolves `spec.eval_example_ids` via `ExampleStore`
+2. Driver resolves each ID batch in `spec.evals` via `ExampleStore`, preserving group boundaries and rejecting collisions with fixed evaluation names
 3. `batch = source.generate(...)` → persisted via `generated_ids: tuple[str, ...] = store.put_batch(batch)`
-4. `artifacts = learner.train_step(...)` for `loop.probe_mode=stateful` (default), or `learner.probe(...)` for `stateless`, with the generated batch, evaluation batches, and signal artifact request.
+4. `loop.learner_plan` selects rollback measurement, persistent training (default), or measurement followed by persistent training. `EvalRequest.include_generated` appends the generated examples to its evaluation group before learner execution.
 5. `sig = signal.compute(artifacts, ctx)`
 6. `directive = optimizer.tell(spec, generated_ids, sig)`
 7. If `directive` is not `None`, driver resolves `directive.example_ids` via `ExampleStore` into `WeightUpdate(examples, advantages, metadata)` and calls `source.update_weights(update)`.
@@ -23,9 +23,9 @@ A declarative YAML **Recipe** composes six primary slots (`Source`, `Learner`, `
 * **Validated recipe parameters:** `validate_recipe()` returns a frozen `ValidatedRecipe` whose `recipe` preserves the original parsed recipe. Call `resolved_recipe()` to include schema-resolved plugin defaults, as used by CLI manifests, cache keys, and resume fingerprints. `observer_params: tuple[BaseModel, ...]` preserves one validated model per observer in recipe order (empty when absent). `load_recipe()` and `validate_recipe()` reject non-finite floats (`.inf`, `-.inf`, `.nan`), including nested plugin parameters, with `RecipeValidationError` before run output is written.
 * **Phase 0 configuration:** `optimizer.params.batch_size` owns generation size; `loop.batch_size` is removed and rejected. `loop.probe_steps` owns the explicit positive integer `steps` passed to both learner update verbs; `learner.params.inner_steps` is removed and rejected. Trainable HF source and learner parameters accept only `dtype="float32"`: 16-bit master weights are unsupported. `HFLearnerConfig.eval_micro_batch` defaults to 32, accepts a positive integer or `None` for an unchunked forward, and rejects booleans. Evaluation accumulates token-weighted loss and ordered per-example losses across chunks. Causal loss forwards only the positions with next-token targets and masks invalid targets with `ignore_index=-100`, avoiding a boolean-indexed vocabulary-sized logits copy. Logical token/FLOPs accounting remains unchanged.
 * **Atomic validation:** Plugin entry-point discovery stages each group and publishes it only after every entry succeeds; a failed group retains its prior registrations and stays unloaded. REINFORCE rejects duplicate generated IDs, IDs already in replay, and duplicate restored replay IDs before changing its baseline or buffer. HFSource snapshots validate AdamW settings, parameter IDs, exact state fields, scalar finite nonnegative integer steps, and moment shape/dtype/finiteness/nonnegative variance before committing live weights or optimizer state; serialized dtypes are checked before AdamW can cast them.
-* **Protocol purity:** No class-level default attributes on `typing.Protocol` definitions so structurally matched third-party plugins never break. Optional flags (`is_deterministic`, `cache_version`, `requires_stateful_probe`) are read via `getattr(cls, ..., default)`.
-* **Explicit probe timing:** `ProbeArtifacts` carries `pre_eval_losses: dict[str, float]`, `post_eval_losses: dict[str, float]`, and `train_loss_curve: tuple[float, ...]` so stateful loss-drop rewards (EpiGen) and scaling-law curves (EpiSelect) are first-class.
-* **Explicit learner verbs:** A single `Learner` exposes `evaluate`, `probe`, and `train_step`, plus plain control state and snapshots. There is no `Learner.mode` or HF mode subclass/configuration. `evaluate()` preserves weights, optimizer state, gradients, module modes, and RNGs; core `EvalResult` reports token-weighted batch loss, ordered per-example losses, and nullable forward FLOPs. `probe()` always restores weights, optimizer, and control state in `finally`. `train_step()` persists updates without a full model/AdamW backup; both verbs share the HF update loop, restore gradients/module modes in `finally`, and run each hook only before the final inner update. `ProbeArtifacts.train_flops` and `eval_flops` report known model work separately; total `flops` remains unknown with arbitrary derivative hooks.
+* **Protocol purity:** No class-level default attributes on `typing.Protocol` definitions so structurally matched third-party plugins never break. Optional flags (`is_deterministic`, `cache_version`) are read via `getattr(cls, ..., default)`.
+* **Explicit probe timing:** `ProbeArtifacts` carries `pre_eval_losses: dict[str, tuple[BatchLoss, ...]]`, `post_eval_losses: dict[str, tuple[BatchLoss, ...]]`, and `train_loss_curve: tuple[float, ...]` so loss-drop rewards (EpiGen) and scaling-law curves (EpiSelect) are first-class.
+* **Explicit learner verbs:** A single `Learner` exposes `evaluate`, `probe`, and `train_step`, plus plain control state and snapshots. There is no `Learner.mode` or HF mode subclass/configuration. `evaluate()` preserves weights, optimizer state, gradients, module modes, and RNGs; core `EvalResult` reports token-weighted batch loss, ordered per-example losses, and nullable forward FLOPs. `probe()` always restores weights, buffers, and control state in `finally`. `RollbackOptimizerInit.CARRY` rolls back the persistent optimizer too; `FRESH` uses a temporary AdamW over the same parameters without copying or touching persistent moments. `train_step()` persists updates without a full model/AdamW backup; both verbs share the HF update loop, restore gradients/module modes in `finally`, and run each hook only before the final inner update. `ProbeArtifacts.train_flops` and `eval_flops` report known model work separately; total `flops` remains unknown with arbitrary derivative hooks.
 * **Unbiased policy gradients:** `Example.provenance` records `SamplingParams(temperature, top_p, top_k)`. `HFSource.update_weights()` recomputes sequence log-probs under the exact recorded `temperature` and rejects truncated sampling (`top_p` below `1.0` or `top_k` above `0`) loudly.
 * **Gradient-safe `HookSpec` isolation:** Custom research hooks (e.g., spectral geometry, Hutchinson traces) are declared as `HookSpec(name, version, config_hash, factory)` so cache keys hash `(name, version, config_hash)`. Hooks are strictly read-only, receive an isolated `torch.Generator` RNG stream, must use `torch.autograd.grad(..., create_graph=True)` (never `.backward()`), use `retain_graph=True` only when needed for subsequent derivative computation, explicitly detach results and free all hook-owned graph references and probe tensors before `probe()` exits (including exceptional exits), remove all handles in `finally`, restore pre-hook parameter bytes and clear stray gradients on hook failure (including `train_step()`, preserving earlier successful updates), and preserve parameter `.grad` tensors and post-step weights bit-identically on CPU (and within numerical tolerance on GPU).
 * **Unified trainer input:** `Trainer.train(target: DatasetRef | RLEnvironment, output_dir: Path)` supports both dataset-based pretraining/SFT and environment-based RL fine-tuning.
@@ -89,13 +89,13 @@ steps. Before each step the driver checks the cumulative budget:
     |
  2. optimizer.ask(ctx) -> GenerationSpec
     |
- 3. store.get_by_ids(spec.eval_example_ids) -> append to eval_batches["buffer"]
+ 3. resolve spec.evals[name].batches -> ordered groups; reject fixed-name collisions
     |
  4. generation cache lookup -> source.generate(spec, seed) on miss
     |                         -> store.put_batch(examples) -> generated_ids
     |
- 5. signal.artifact_request() -> learner.train_step(...) for loop.probe_mode=stateful
-    |                        or learner.probe(...) for stateless (cacheable)
+ 5. append generated batches where requested; signal.artifact_request()
+    | -> rollback probe (cacheable), persistent train, or probe then train
     |
  6. signal.compute(artifacts, ctx) -> SignalResult
     |
@@ -120,14 +120,14 @@ A generation cache hit is usable only if every cached ID is in the current store
 view; payloads are read from the store, never duplicated in the cache.
 `CachedGeneration.post_source_state` records plain post-generation control state;
 cache hits replay it through `source.load_state_dict()` when present, preserving
-deterministic stateful source transitions. Stateful loops always execute
-`train_step()` without reading or writing probe artifacts in the cache:
+deterministic stateful source transitions. Plans that persist updates always
+execute `train_step()` without reading or writing probe artifacts in the cache:
 `trajectory_key` chains their batch/config/hook
 history because cached artifacts cannot replay weight transitions. Independent
 `source_trajectory_key` chains successful source updates, invalidating generation
-keys even with stateless probing and a shared cache. Both keys enter generation
+keys even with rollback probing and a shared cache. Both keys enter generation
 configuration and survive checkpoints. Optional flags use explicit defaults:
-`is_deterministic=True`, `cache_version="1"`, `requires_stateful_probe=False`.
+`is_deterministic=True`, `cache_version="1"`.
 
 Direct Python `LoopDriver` callers also receive schema-resolved cache keys and
 resume fingerprints for the source, learner, signal, and optimizer. Resolution
@@ -154,7 +154,7 @@ runs/<run_id>/
         `-- source/                # Trainable sources only; plugin-defined layout
 ```
 
-Checkpoint `state.json` contains version, completed steps, both trajectory keys,
+Checkpoint `state.json` version 2 contains completed steps, both trajectory keys,
 `recipe_fingerprint`, `recipe_canonical_hash`, budget state, store index view,
 source/optimizer control state, Python/NumPy and optional Torch CPU RNG state,
 and relative learner/source snapshot references.
@@ -174,8 +174,8 @@ order, independent of wall-clock time.
 Resume preflight rejects missing recipe fingerprints and compares the resolved
 recipe's `resume_fingerprint()`, which excludes only `budget`. Budget-only
 extensions may continue a run; seed, slot, plugin-parameter, or
-`LoopConfig.probe_mode` changes require a new run. `probe_mode` defaults to
-`ProbeMode.STATEFUL` and is included in the resume fingerprint. Checkpoints
+`LoopConfig.learner_plan` or `rollback_optimizer` changes require a new run.
+Both fields participate in canonical hashes and resume fingerprints. Checkpoints
 require their owning run directory's `store/` shards:
 resuming into a different `--out` without those shards fails before creating the
 destination. An older checkpoint also fails preflight if future `step_*`
@@ -190,6 +190,37 @@ and startup I/O, before the next step. After preflight succeeds, `on_run_end` ru
 in `finally`, including error exits; rejected preflight calls no observers.
 Unknown FLOPs remain `None` (JSON `null`); `0.0` means known zero work.
 Unknown compute under a FLOPs cap raises before budget counters change.
+
+### Commit 2 core contracts
+
+`BatchLoss(loss_sum, n_tokens)` is frozen, requires a finite non-boolean numeric
+sum and a positive integer token count, and exposes `mean`. `EvalRequest` is
+frozen and contains ordered nested ID tuples plus `include_generated=False`.
+An empty group is `()`. `GenerationSpec.evals` replaces `eval_example_ids`.
+Fixed driver batches are wrapped as single-batch groups; already grouped input
+is preserved. Group names may not collide with optimizer requests.
+
+`LearnerPlan` replaces `ProbeMode`: `rollback` measures with rollback,
+`persistent` trains once, and `measure_then_persist` probes then trains with
+empty evaluations and `ArtifactRequest()`. The two phases use distinct
+deterministically derived 64-bit seeds. Only rollback artifacts may be cached;
+its key includes `RollbackOptimizerInit` (`carry` by default, or `fresh`).
+Persistent transitions chain the trajectory once per outer step. Signals consume
+measurement artifacts in the two-phase plan, regardless of update artifacts.
+
+`StepEvent` v2 reports grouped losses, `measure_learner_flops`,
+`update_learner_flops`, and `persistent_learner_steps`. For S inner updates,
+rollback reports S physical updates and zero persistent updates; persistent
+reports S of each; measure-then-persist reports 2S physical and S persistent
+updates. Total learner FLOPs sum both phases and remain unknown if either is
+unknown. Cache-hit accounting retains the existing logical-work convention.
+Cache record schema is v2; unchanged example-store indices remain v1.
+
+Epiplexity is independent of the learner plan. Its existing key-sum reduction
+uses each group's token-weighted mean, summing pre/post drops across selected
+keys. A present empty group contributes zero. Batch-mean pooling, batch replay,
+source objective profiles, and learner sequence views remain deferred.
+
 
 ### Explicit Non-Goals (Deferred to v1.1 / v2)
 

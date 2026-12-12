@@ -1,8 +1,9 @@
-"""Stateful evaluation loss reduction and training-curve area.
+"""Grouped evaluation loss reduction and training-curve area.
 
 This implements LADDER's sum of named evaluation loss drops. It does not claim
 upstream EpiGen fidelity: upstream includes the current batch in its reward,
-whereas the driver supplies replay batches only. Empty replay has zero reward.
+whereas the current optimizer requests replay batches only. Empty replay has zero
+reward. Each named group uses its token-weighted mean before summing loss drops.
 Training AUC uses trapezoids with unit spacing, not an upstream hyperparameter.
 """
 
@@ -16,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from litl.core.interfaces import (
     ArtifactRequest,
+    BatchLoss,
     LoopContext,
     ProbeArtifacts,
     SignalResult,
@@ -35,6 +37,20 @@ def _finite(value: object, name: str) -> float:
     if not math.isfinite(result):
         raise ValueError(f"{name} must be a finite number")
     return result
+
+
+def _group_mean(batches: tuple[BatchLoss, ...], name: str) -> float:
+    if type(batches) is not tuple or any(
+        not isinstance(batch, BatchLoss) for batch in batches
+    ):
+        raise ValueError(f"{name} must be a tuple of BatchLoss records")
+    if not batches:
+        return 0.0
+    return _finite(
+        sum(batch.loss_sum for batch in batches)
+        / sum(batch.n_tokens for batch in batches),
+        name,
+    )
 
 
 class EpiplexitySignalConfig(BaseModel):
@@ -61,10 +77,9 @@ class EpiplexitySignalConfig(BaseModel):
 
 
 class EpiplexitySignal:
-    """Pure loss-drop signal requiring the driver's stateful learner verb."""
+    """Pure loss-drop signal independent of learner persistence."""
 
     config_schema: ClassVar[type[BaseModel]] = EpiplexitySignalConfig
-    requires_stateful_probe: ClassVar[bool] = True
 
     def __init__(self, config: EpiplexitySignalConfig) -> None:
         self._config = config
@@ -106,8 +121,8 @@ class EpiplexitySignal:
         losses = tuple(_finite(value, "Training loss") for value in curve)
         drops = []
         for key in pre:
-            before = _finite(pre[key], f"Pre-evaluation loss {key!r}")
-            after = _finite(post[key], f"Post-evaluation loss {key!r}")
+            before = _group_mean(pre[key], f"Pre-evaluation loss {key!r}")
+            after = _group_mean(post[key], f"Post-evaluation loss {key!r}")
             if self._config.eval_keys is None or key in self._config.eval_keys:
                 drops.append(before - after)
         reduction = _finite(sum(drops, 0.0), "Loss reduction")

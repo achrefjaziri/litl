@@ -14,9 +14,9 @@ For mypy --strict, annotate plugin class metadata explicitly:
     config_schema: ClassVar[type[BaseModel]]
 
 Optional class flags are deliberately absent from protocols. Callers use
-getattr(plugin, "is_deterministic", True), getattr(plugin, "cache_version", "1"),
-and getattr(signal_cls, "requires_stateful_probe", False). A false determinism
-flag bypasses cache reuse; version changes invalidate keys. Capability checks
+getattr(plugin, "is_deterministic", True) and getattr(plugin, "cache_version", "1")
+with explicit defaults. A false determinism flag bypasses cache reuse; version
+changes invalidate keys. Capability checks
 use required <= available sets, with no hierarchy among operations.
 
 FLOPs are counts of floating-point operations: None means unknown, while 0.0
@@ -24,6 +24,7 @@ means known zero work. Unknown compute propagates to totals and is invalid under
 a total-FLOPs cap. Durations use seconds; steps and token counts are nonnegative.
 """
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -34,10 +35,12 @@ from pydantic import BaseModel
 
 __all__ = [
     "ArtifactRequest",
+    "BatchLoss",
     "Capability",
     "CheckpointRef",
     "DatasetRef",
     "EvalEvent",
+    "EvalRequest",
     "EvalResult",
     "Evaluator",
     "Example",
@@ -45,13 +48,14 @@ __all__ = [
     "GenerationSpec",
     "HookSpec",
     "Learner",
+    "LearnerPlan",
     "LoopContext",
     "Observer",
     "Optimizer",
     "ProbeArtifacts",
-    "ProbeMode",
     "Provenance",
     "RLEnvironment",
+    "RollbackOptimizerInit",
     "SamplingParams",
     "Signal",
     "SignalResult",
@@ -78,15 +82,61 @@ class Capability(StrEnum):
     TRAINABLE = "trainable"
 
 
-class ProbeMode(StrEnum):
-    """Loop-owned routing between persistent training and rollback probes.
+class LearnerPlan(StrEnum):
+    """Driver-owned measurement and persistent-update routing."""
 
-    STATELESS calls probe() and may cache deterministic artifacts. STATEFUL calls
-    train_step() on every step, preserving the learner's weight transition.
-    """
+    ROLLBACK = "rollback"
+    PERSISTENT = "persistent"
+    MEASURE_THEN_PERSIST = "measure_then_persist"
 
-    STATELESS = "stateless"
-    STATEFUL = "stateful"
+
+class RollbackOptimizerInit(StrEnum):
+    """Use carried optimizer moments or a fresh optimizer for a rollback probe."""
+
+    CARRY = "carry"
+    FRESH = "fresh"
+
+
+@dataclass(frozen=True)
+class BatchLoss:
+    """Exact loss sum and positive valid-target count for one evaluation batch."""
+
+    loss_sum: float
+    n_tokens: int
+
+    def __post_init__(self) -> None:
+        if type(self.loss_sum) not in (int, float):
+            raise ValueError("loss_sum must be a finite number, not bool")
+        try:
+            finite = math.isfinite(self.loss_sum)
+        except OverflowError as exc:
+            raise ValueError("loss_sum must be finite") from exc
+        if not finite:
+            raise ValueError("loss_sum must be finite")
+        if type(self.n_tokens) is not int or self.n_tokens <= 0:
+            raise ValueError("n_tokens must be a positive integer")
+
+    @property
+    def mean(self) -> float:
+        """Return the token-weighted batch mean."""
+        return self.loss_sum / self.n_tokens
+
+
+@dataclass(frozen=True)
+class EvalRequest:
+    """Ordered stored-ID batches, optionally followed by the generated batch."""
+
+    batches: tuple[tuple[str, ...], ...] = ()
+    include_generated: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.batches) is not tuple or any(
+            type(batch) is not tuple or any(type(item) is not str for item in batch)
+            for batch in self.batches
+        ):
+            raise ValueError("batches must be a tuple of tuples of string IDs")
+        if type(self.include_generated) is not bool:
+            raise ValueError("include_generated must be bool")
 
 
 @dataclass(frozen=True)
@@ -211,15 +261,15 @@ class DatasetRef:
 class GenerationSpec:
     """Optimizer request for n examples and optional conditioning.
 
-    Only LoopDriver resolves eval_example_ids, preserving their order under the
-    "buffer" evaluation batch. Optimizers pass IDs rather than store handles.
+    Only LoopDriver resolves evals, preserving named groups and batch boundaries.
+    Optimizers pass IDs rather than store handles.
     conditioning=None requests the source's unconditioned behavior.
     """
 
     id: str
     n: int
     conditioning: dict[str, Any] | None = None
-    eval_example_ids: tuple[str, ...] = ()
+    evals: dict[str, EvalRequest] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -335,15 +385,16 @@ class EvalResult:
 class ProbeArtifacts:
     """Detached probe measurements with explicit evaluation timing and compute.
 
-    Loss mappings use evaluation batch names; train_loss_curve follows training
-    order. learner_steps counts updates, not examples. FLOPs None means unknown;
+    Loss mappings preserve named groups and ordered per-batch sums/token counts;
+    empty groups are (). train_loss_curve follows training order. learner_steps
+    counts updates, not examples. FLOPs None means unknown;
     0.0 means known zero work. hook_results must hold no live tensors or graphs.
     train_flops and eval_flops describe model work independently of total flops;
     unknown hook work keeps the total unknown even when both components are known.
     """
 
-    pre_eval_losses: dict[str, float] = field(default_factory=dict)
-    post_eval_losses: dict[str, float] = field(default_factory=dict)
+    pre_eval_losses: dict[str, tuple[BatchLoss, ...]] = field(default_factory=dict)
+    post_eval_losses: dict[str, tuple[BatchLoss, ...]] = field(default_factory=dict)
     train_loss_curve: tuple[float, ...] = ()
     hook_results: dict[str, Any] = field(default_factory=dict)
     flops: float | None = None
@@ -372,6 +423,8 @@ class StepEvent:
     Compute, tokens, learner_steps, and wall_clock_seconds describe this step,
     not cumulative totals. FLOPs None means unknown, 0.0 means known zero work;
     observers preserve None as null. schema_version identifies the record format.
+    learner_steps counts both phases; persistent_learner_steps counts retained
+    updates only. Split FLOPs are 0.0 for a phase that did not execute.
     """
 
     step: int
@@ -381,13 +434,16 @@ class StepEvent:
     source_gen_flops: float | None = None
     source_train_flops: float | None = None
     learner_flops: float | None = None
+    measure_learner_flops: float | None = None
+    update_learner_flops: float | None = None
+    persistent_learner_steps: int = 0
     generated_tokens: int = 0
     learner_steps: int = 0
     wall_clock_seconds: float = 0.0
-    schema_version: int = 1
+    schema_version: int = 2
     conditioning: dict[str, Any] | None = None
-    pre_eval_losses: dict[str, float] = field(default_factory=dict)
-    post_eval_losses: dict[str, float] = field(default_factory=dict)
+    pre_eval_losses: dict[str, tuple[BatchLoss, ...]] = field(default_factory=dict)
+    post_eval_losses: dict[str, tuple[BatchLoss, ...]] = field(default_factory=dict)
     source_metrics: dict[str, float] = field(default_factory=dict)
     optimizer_metrics: dict[str, float] = field(default_factory=dict)
 
@@ -488,7 +544,7 @@ class Learner(Protocol):
 
     evaluate() preserves training state. probe() always rolls back weights,
     optimizer, and control state, including on failure. train_step() persists
-    updates. LoopConfig.probe_mode chooses the driver's verb. Honor requested
+    updates. LoopConfig.learner_plan chooses the driver's verb. Honor requested
     measurements and HookSpec cleanup, even on failure. Do not retain store
     handles, expose tensors, or advance unrelated global RNG streams.
     """
@@ -503,10 +559,11 @@ class Learner(Protocol):
         self,
         examples: tuple[Example, ...],
         *,
-        eval_batches: dict[str, tuple[Example, ...]],
+        eval_batches: dict[str, tuple[tuple[Example, ...], ...]],
         request: ArtifactRequest,
         steps: int,
         seed: int,
+        optimizer_init: RollbackOptimizerInit = RollbackOptimizerInit.CARRY,
     ) -> ProbeArtifacts:
         """Temporarily train for steps updates and always restore the starting state.
 
@@ -516,6 +573,7 @@ class Learner(Protocol):
             request: Measurement flags and isolated read-only hooks.
             steps: Number of learner updates, not a token count.
             seed: Seed for reproducible probe-local randomness.
+            optimizer_init: Carry moments or use an isolated fresh optimizer.
 
         Returns:
             Detached measurements, actual update count, and FLOPs (None if unknown).
@@ -527,7 +585,7 @@ class Learner(Protocol):
         self,
         examples: tuple[Example, ...],
         *,
-        eval_batches: dict[str, tuple[Example, ...]],
+        eval_batches: dict[str, tuple[tuple[Example, ...], ...]],
         request: ArtifactRequest,
         steps: int,
         seed: int,
@@ -569,8 +627,8 @@ class Learner(Protocol):
 class Signal(Protocol):
     """Pure measurement-to-reward mapping with no ownership of learner state.
 
-    Declare config_schema; requires_stateful_probe is optional and defaults to
-    False via getattr. artifact_request() declares all required measurements.
+    Declare config_schema. artifact_request() declares all required measurements;
+    learner persistence is independent of the signal.
     """
 
     config_schema: ClassVar[type[BaseModel]]

@@ -37,7 +37,10 @@ class JsonlObserver:
     """Single-writer, read-only telemetry with flushed schema-versioned JSON lines.
 
     Every callback closes its files; non-finite JSON numbers fail and None FLOPs
-    remain null. Periodic samples and rewind operations use sibling .tmp files
+    remain null. StepEvent v2 BatchLoss tuples become ordered arrays of
+    loss_sum/n_tokens objects; empty groups remain empty arrays. Split learner
+    FLOPs and persistent step counts remain flat event fields. Periodic samples
+    and rewind operations use sibling .tmp files
     committed by os.replace. Inputs and random streams are never mutated.
     """
 

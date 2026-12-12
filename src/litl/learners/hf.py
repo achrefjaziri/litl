@@ -38,12 +38,14 @@ from litl.core.budget import estimate_forward_flops, estimate_train_flops
 from litl.core.errors import RecipeValidationError
 from litl.core.interfaces import (
     ArtifactRequest,
+    BatchLoss,
     Capability,
     CheckpointRef,
     EvalResult,
     Example,
     HookSpec,
     ProbeArtifacts,
+    RollbackOptimizerInit,
 )
 
 if TYPE_CHECKING:
@@ -378,6 +380,12 @@ class HFLearner:
             del ids, attention, logits, targets, valid, loss
 
     def _evaluate_rows(self, rows: tuple[list[int], ...]) -> EvalResult:
+        loss, per_example, flops = self._evaluate_batch_rows(rows)
+        return EvalResult(loss.mean, per_example, flops)
+
+    def _evaluate_batch_rows(
+        self, rows: tuple[list[int], ...]
+    ) -> tuple[BatchLoss, tuple[float, ...], float]:
         import torch
         from torch.nn.functional import cross_entropy
 
@@ -421,12 +429,10 @@ class HFLearner:
                     # Free this chunk's logits before allocating the next forward.
                     ids = attention = logits = valid = targets = None
                     token_losses = counts = sums = None
-                return EvalResult(
-                    loss=loss_sum / target_count,
-                    per_example_losses=tuple(per_example),
-                    flops=estimate_forward_flops(
-                        self._num_params, self._token_count(rows)
-                    ),
+                return (
+                    BatchLoss(loss_sum, target_count),
+                    tuple(per_example),
+                    estimate_forward_flops(self._num_params, self._token_count(rows)),
                 )
         finally:
             for module, training in modes:
@@ -551,19 +557,21 @@ class HFLearner:
         self,
         examples: tuple[Example, ...],
         *,
-        eval_batches: dict[str, tuple[Example, ...]],
+        eval_batches: dict[str, tuple[tuple[Example, ...], ...]],
         request: ArtifactRequest,
         steps: int,
         seed: int,
+        optimizer_init: RollbackOptimizerInit = RollbackOptimizerInit.CARRY,
     ) -> ProbeArtifacts:
         """Temporarily train and measure, restoring all learner state on every exit.
 
         Args:
             examples: Training batch, with stored tokens preferred over text.
-            eval_batches: Named batches for requested pre/post evaluation.
+            eval_batches: Named groups of batches for requested pre/post evaluation.
             request: Measurement flags and read-only HookSpec callbacks.
             steps: Required positive integer update count.
             seed: Nonnegative 64-bit seed for probe-local randomness.
+            optimizer_init: Carry moments or create isolated fresh AdamW state.
 
         Returns:
             Detached measurements. Each hook runs once, immediately before the
@@ -576,10 +584,15 @@ class HFLearner:
             RuntimeError: A hook mutates gradients/weights or training is nonfinite.
             Exception: Hook errors propagate after cleanup and complete rollback.
         """
+        optimizer_init = RollbackOptimizerInit(optimizer_init)
         weights = {
             name: t.detach().clone() for name, t in self._model.state_dict().items()
         }
-        optimizer_state = deepcopy(self._optimizer.state_dict())
+        optimizer_state = (
+            deepcopy(self._optimizer.state_dict())
+            if optimizer_init is RollbackOptimizerInit.CARRY
+            else None
+        )
         control = self.state_dict()
         try:
             return self._run_updates(
@@ -588,11 +601,17 @@ class HFLearner:
                 request=request,
                 steps=steps,
                 seed=seed,
+                optimizer=(
+                    self._optimizer
+                    if optimizer_init is RollbackOptimizerInit.CARRY
+                    else self._new_optimizer()
+                ),
             )
         finally:
             try:
                 self._model.load_state_dict(weights, strict=True)
-                self._optimizer.load_state_dict(optimizer_state)
+                if optimizer_state is not None:
+                    self._optimizer.load_state_dict(optimizer_state)
                 self.load_state_dict(control)
             finally:
                 del weights, optimizer_state, control
@@ -601,7 +620,7 @@ class HFLearner:
         self,
         examples: tuple[Example, ...],
         *,
-        eval_batches: dict[str, tuple[Example, ...]],
+        eval_batches: dict[str, tuple[tuple[Example, ...], ...]],
         request: ArtifactRequest,
         steps: int,
         seed: int,
@@ -623,16 +642,18 @@ class HFLearner:
             request=request,
             steps=steps,
             seed=seed,
+            optimizer=self._optimizer,
         )
 
     def _run_updates(
         self,
         examples: tuple[Example, ...],
         *,
-        eval_batches: dict[str, tuple[Example, ...]],
+        eval_batches: dict[str, tuple[tuple[Example, ...], ...]],
         request: ArtifactRequest,
         steps: int,
         seed: int,
+        optimizer: AdamW,
     ) -> ProbeArtifacts:
         import torch
 
@@ -644,7 +665,10 @@ class HFLearner:
         if len({h.name for h in request.hooks}) != len(request.hooks):
             raise ValueError("Probe hook names must be unique")
         rows = self._tokens(examples)
-        evaluation = {name: self._tokens(batch) for name, batch in eval_batches.items()}
+        evaluation = {
+            name: tuple(self._tokens(batch) for batch in batches)
+            for name, batches in eval_batches.items()
+        }
         gradients = tuple(
             (p.grad, None if p.grad is None else p.grad.detach().clone())
             for p in self._parameters
@@ -652,8 +676,8 @@ class HFLearner:
         modes: tuple[tuple[Module, bool], ...] = tuple(
             (m, m.training) for m in self._model.modules()
         )
-        pre: dict[str, float] = {}
-        post: dict[str, float] = {}
+        pre: dict[str, tuple[BatchLoss, ...]] = {}
+        post: dict[str, tuple[BatchLoss, ...]] = {}
         curve: list[float] = []
         hook_results: dict[str, float] = {}
         train_flops = eval_flops = 0.0
@@ -661,14 +685,16 @@ class HFLearner:
         try:
             with self._isolated_rng(seed):
                 if request.pre_eval_losses:
-                    for name, batch in evaluation.items():
-                        result = self._evaluate_rows(batch)
-                        pre[name] = result.loss
-                        assert result.flops is not None
-                        eval_flops += result.flops
+                    for name, batches in evaluation.items():
+                        losses = []
+                        for batch in batches:
+                            batch_loss, _, flops = self._evaluate_batch_rows(batch)
+                            losses.append(batch_loss)
+                            eval_flops += flops
+                        pre[name] = tuple(losses)
                 self._model.train()
                 for step in range(updates):
-                    self._optimizer.zero_grad(set_to_none=True)
+                    optimizer.zero_grad(set_to_none=True)
                     if step == updates - 1:
                         for hook in request.hooks:
                             hook_results[hook.name] = self._run_hook(
@@ -686,7 +712,7 @@ class HFLearner:
                         error_if_nonfinite=True,
                         foreach=False,
                     )
-                    self._optimizer.step()
+                    optimizer.step()
                     if any(not bool(torch.isfinite(p).all()) for p in self._parameters):
                         raise RuntimeError(
                             "HFLearner AdamW produced non-finite weights"
@@ -696,11 +722,13 @@ class HFLearner:
                         self._num_params, self._token_count(rows)
                     )
                 if request.post_eval_losses:
-                    for name, batch in evaluation.items():
-                        result = self._evaluate_rows(batch)
-                        post[name] = result.loss
-                        assert result.flops is not None
-                        eval_flops += result.flops
+                    for name, batches in evaluation.items():
+                        losses = []
+                        for batch in batches:
+                            batch_loss, _, flops = self._evaluate_batch_rows(batch)
+                            losses.append(batch_loss)
+                            eval_flops += flops
+                        post[name] = tuple(losses)
                 return ProbeArtifacts(
                     pre_eval_losses=pre,
                     post_eval_losses=post,

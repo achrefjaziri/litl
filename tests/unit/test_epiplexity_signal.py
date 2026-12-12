@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import math
 import subprocess
 import sys
@@ -32,7 +33,18 @@ def _artifacts(**overrides: Any) -> ProbeArtifacts:
         "train_loss_curve": (4.0, 2.0, 1.0),
         "learner_steps": 3,
     }
-    return ProbeArtifacts(**(values | overrides))
+    values.update(overrides)
+    batch_loss = importlib.import_module("litl.core.interfaces").BatchLoss
+    for field in ("pre_eval_losses", "post_eval_losses"):
+        mapping = values[field]
+        if isinstance(mapping, dict):
+            values[field] = {
+                key: (batch_loss(value, 1),)
+                if type(value) is float and math.isfinite(value)
+                else value
+                for key, value in mapping.items()
+            }
+    return ProbeArtifacts(**values)
 
 
 def test_signed_sum_and_trapezoidal_area_preserve_inputs() -> None:
@@ -146,7 +158,8 @@ def test_worsening_evaluation_loss_produces_negative_reward() -> None:
 def test_schema_and_artifact_request() -> None:
     signal = _signal()
     assert signal.config_schema is EpiplexitySignalConfig
-    assert signal.requires_stateful_probe is True
+    assert not getattr(signal, "requires_stateful_probe", False)
+    assert "requires_stateful_probe" not in vars(EpiplexitySignal)
     assert signal.artifact_request() == ArtifactRequest(
         pre_eval_losses=True, post_eval_losses=True, train_loss_curve=True
     )
@@ -191,14 +204,14 @@ def test_nonfinite_losses_fail_without_mutation(field: str, value: float) -> Non
     )
     artifacts = _artifacts(**updates)
     original = repr(artifacts)
-    with pytest.raises(ValueError, match="finite number"):
+    with pytest.raises(ValueError, match="finite|BatchLoss|batch"):
         _signal().compute(artifacts, CONTEXT)
     assert repr(artifacts) == original
 
 
 @pytest.mark.parametrize("value", [True, "1.0", None, 10**400])
 def test_invalid_evaluation_numbers_fail(value: object) -> None:
-    with pytest.raises(ValueError, match="Pre-evaluation loss.*finite number"):
+    with pytest.raises(ValueError, match="[Pp]re.*loss|BatchLoss|batch"):
         _signal().compute(
             _artifacts(pre_eval_losses={"buffer": value, "held_out": 1.0}), CONTEXT
         )
@@ -266,3 +279,42 @@ class TestEpiplexitySignalContract(SignalContractTests):
 
     def make_loop_context(self) -> LoopContext:
         return CONTEXT
+
+
+@pytest.mark.parametrize(
+    "keys,expected", [(None, 2.5), (("buffer",), 3.0), (("held_out",), -0.5)]
+)
+def test_key_sum_uses_token_weighted_group_means(
+    keys: tuple[str, ...] | None,
+    expected: float,
+) -> None:
+    batch_loss = importlib.import_module("litl.core.interfaces").BatchLoss
+    artifacts = _artifacts(
+        pre_eval_losses={
+            "buffer": (batch_loss(18.0, 2), batch_loss(6.0, 6)),
+            "held_out": (batch_loss(2.0, 2),),
+        },
+        post_eval_losses={
+            "buffer": (batch_loss(6.0, 2), batch_loss(-6.0, 6)),
+            "held_out": (batch_loss(3.0, 2),),
+        },
+    )
+    original = deepcopy(artifacts)
+    result = EpiplexitySignal.from_config(
+        EpiplexitySignalConfig(eval_keys=keys)
+    ).compute(artifacts, CONTEXT)
+    assert result.value == expected
+    assert artifacts == original
+
+
+@pytest.mark.parametrize("keys", [None, ("buffer",)])
+def test_present_empty_group_contributes_known_zero(
+    keys: tuple[str, ...] | None,
+) -> None:
+    artifacts = _artifacts(
+        pre_eval_losses={"buffer": ()}, post_eval_losses={"buffer": ()}
+    )
+    result = EpiplexitySignal.from_config(
+        EpiplexitySignalConfig(eval_keys=keys)
+    ).compute(artifacts, CONTEXT)
+    assert result.value == result.components["loss_reduction"] == 0.0

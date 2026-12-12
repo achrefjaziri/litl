@@ -42,7 +42,6 @@ from litl.core.interfaces import (
     Example,
     GenerationResult,
     GenerationSpec,
-    ProbeMode,
     Provenance,
     SamplingParams,
     TrainableSource,
@@ -319,7 +318,6 @@ class EmptyConfig(BaseModel):
 
 class SchemaOnlyPlugin:
     config_schema: ClassVar[type[BaseModel]] = EmptyConfig
-    mode: ClassVar[ProbeMode] = ProbeMode.STATELESS
     required_capabilities: ClassVar[frozenset[Capability]] = frozenset(
         {Capability.TRAINABLE, Capability.CONDITIONABLE}
     )

@@ -24,6 +24,8 @@ import pytest
 from pydantic import BaseModel
 
 RECORDS = (
+    "BatchLoss",
+    "EvalRequest",
     "SamplingParams",
     "Provenance",
     "Example",
@@ -133,7 +135,8 @@ def test_errors_are_catchable_as_litl_errors_and_preserve_messages(name: str) ->
     ("name", "members"),
     (
         ("Capability", {"FILTERABLE", "CONDITIONABLE", "TRAINABLE"}),
-        ("ProbeMode", {"STATELESS", "STATEFUL"}),
+        ("LearnerPlan", {"ROLLBACK", "PERSISTENT", "MEASURE_THEN_PERSIST"}),
+        ("RollbackOptimizerInit", {"CARRY", "FRESH"}),
     ),
 )
 def test_enums_have_exact_distinct_string_members(name: str, members: set[str]) -> None:
@@ -190,6 +193,7 @@ def test_records_are_frozen_dataclasses_rejecting_assignment_and_deletion(
 @pytest.mark.parametrize(
     ("name", "expected"),
     (
+        ("BatchLoss", {"loss_sum": float, "n_tokens": int}),
         ("SamplingParams", {"temperature": float, "top_p": float, "top_k": int}),
         (
             "GenerationSpec",
@@ -197,7 +201,6 @@ def test_records_are_frozen_dataclasses_rejecting_assignment_and_deletion(
                 "id": str,
                 "n": int,
                 "conditioning": dict[str, Any] | None,
-                "eval_example_ids": tuple[str, ...],
                 "metadata": dict[str, Any],
             },
         ),
@@ -212,8 +215,6 @@ def test_records_are_frozen_dataclasses_rejecting_assignment_and_deletion(
         (
             "ProbeArtifacts",
             {
-                "pre_eval_losses": dict[str, float],
-                "post_eval_losses": dict[str, float],
                 "train_loss_curve": tuple[float, ...],
                 "flops": float | None,
                 "learner_steps": int,
@@ -228,8 +229,6 @@ def test_records_are_frozen_dataclasses_rejecting_assignment_and_deletion(
                 "learner_flops": float | None,
                 "generated_tokens": int,
                 "conditioning": dict[str, Any] | None,
-                "pre_eval_losses": dict[str, float],
-                "post_eval_losses": dict[str, float],
                 "source_metrics": dict[str, float],
                 "optimizer_metrics": dict[str, float],
             },
@@ -262,12 +261,14 @@ def test_sampling_defaults_and_provenance_preserve_sampling_parameters() -> None
     assert get_type_hints(api.Example)["provenance"] is api.Provenance
 
 
-def test_generation_spec_defaults_and_explicit_eval_ids() -> None:
+def test_generation_spec_defaults_and_explicit_evals() -> None:
     api = _interfaces()
     first = api.GenerationSpec(id="request-1", n=2)
     second = api.GenerationSpec(id="request-2", n=1)
     assert first.conditioning is None
-    assert first.eval_example_ids == ()
+    assert first.evals == {}
+    first.evals["buffer"] = api.EvalRequest()
+    assert second.evals == {}
     assert first.metadata == {}
     first.metadata["tag"] = "first-only"
     assert second.metadata == {}
@@ -275,13 +276,15 @@ def test_generation_spec_defaults_and_explicit_eval_ids() -> None:
         id="request-3",
         n=2,
         conditioning={"domain": "science"},
-        eval_example_ids=("eval-2", "eval-1"),
+        evals={"buffer": api.EvalRequest(batches=(("eval-2", "eval-1"),))},
         metadata={"seed": 7},
     )
     assert explicit.id == "request-3"
     assert explicit.n == 2
     assert explicit.conditioning == {"domain": "science"}
-    assert explicit.eval_example_ids == ("eval-2", "eval-1")
+    assert explicit.evals == {
+        "buffer": api.EvalRequest(batches=(("eval-2", "eval-1"),))
+    }
     assert explicit.metadata == {"seed": 7}
 
 
@@ -325,12 +328,12 @@ def test_probe_timing_and_scalar_or_vector_diagnostics_remain_distinct() -> None
     api = _interfaces()
     artifacts = _record(
         api.ProbeArtifacts,
-        pre_eval_losses={"eval": 3.0},
-        post_eval_losses={"eval": 2.0},
+        pre_eval_losses={"eval": (api.BatchLoss(6.0, 2),)},
+        post_eval_losses={"eval": (api.BatchLoss(4.0, 2),)},
         train_loss_curve=(4.0, 3.0, 2.5),
     )
-    assert artifacts.pre_eval_losses == {"eval": 3.0}
-    assert artifacts.post_eval_losses == {"eval": 2.0}
+    assert artifacts.pre_eval_losses == {"eval": (api.BatchLoss(6.0, 2),)}
+    assert artifacts.post_eval_losses == {"eval": (api.BatchLoss(4.0, 2),)}
     assert artifacts.train_loss_curve == (4.0, 3.0, 2.5)
     result = _record(
         api.SignalResult, diagnostics={"norm": 1.5, "spectrum": [3.0, 1.0]}
@@ -512,11 +515,11 @@ def test_plugin_metadata_is_available_on_classes_without_protocol_defaults(
     protocol = getattr(api, name)
     annotation = get_type_hints(protocol)[field]
     assert get_origin(annotation) is typing.ClassVar
-    expected = api.ProbeMode if field == "mode" else type[BaseModel]
+    expected = type[BaseModel]
     assert get_args(annotation) == (expected,)
     assert field not in vars(protocol)
     members = _duck_members(protocol)
-    value = api.ProbeMode.STATEFUL if field == "mode" else BaseModel
+    value = BaseModel
     members[field] = value
     plugin_type = type("ExternalPlugin", (), members)
     plugin = plugin_type()
@@ -686,17 +689,18 @@ def test_step_telemetry_defaults_are_empty_and_independent() -> None:
 
 
 def test_step_telemetry_preserves_conditioning_losses_and_metrics() -> None:
+    api = _interfaces()
     event = _record(
         _interfaces().StepEvent,
         conditioning={"domain": "science"},
-        pre_eval_losses={"eval": 3.0},
-        post_eval_losses={"eval": 2.0},
+        pre_eval_losses={"eval": (api.BatchLoss(6.0, 2),)},
+        post_eval_losses={"eval": (api.BatchLoss(4.0, 2),)},
         source_metrics={"loss": 0.5},
         optimizer_metrics={"baseline": -0.25},
     )
     assert event.conditioning == {"domain": "science"}
-    assert event.pre_eval_losses == {"eval": 3.0}
-    assert event.post_eval_losses == {"eval": 2.0}
+    assert event.pre_eval_losses == {"eval": (api.BatchLoss(6.0, 2),)}
+    assert event.post_eval_losses == {"eval": (api.BatchLoss(4.0, 2),)}
     assert event.source_metrics == {"loss": 0.5}
     assert event.optimizer_metrics == {"baseline": -0.25}
 
@@ -768,3 +772,101 @@ def test_step_event_preserves_generated_token_accounting() -> None:
     api = _interfaces()
     assert _record(api.StepEvent).generated_tokens == 0
     assert _record(api.StepEvent, generated_tokens=23).generated_tokens == 23
+
+
+@pytest.mark.parametrize("loss_sum,n_tokens", [(9.0, 3), (0.0, 1), (-2.0, 4)])
+def test_batch_loss_mean(loss_sum: float, n_tokens: int) -> None:
+    record = _interfaces().BatchLoss(loss_sum, n_tokens)
+    assert record.loss_sum == loss_sum
+    assert record.n_tokens == n_tokens
+    assert record.mean == loss_sum / n_tokens
+
+
+@pytest.mark.parametrize(
+    "value", [float("nan"), float("inf"), -float("inf"), True, False]
+)
+def test_batch_loss_rejects_nonfinite_or_boolean_loss(value: object) -> None:
+    batch_loss = _interfaces().BatchLoss
+    with pytest.raises(ValueError, match="loss_sum|finite|bool"):
+        batch_loss(value, 1)
+
+
+@pytest.mark.parametrize("value", [True, False, 1.0, "1", None, 0, -1])
+def test_batch_loss_requires_positive_integer_tokens(value: object) -> None:
+    batch_loss = _interfaces().BatchLoss
+    with pytest.raises(ValueError, match="n_tokens|positive|int"):
+        batch_loss(1.0, value)
+
+
+def test_eval_request_defaults_and_group_order() -> None:
+    api = _interfaces()
+    assert api.EvalRequest().batches == ()
+    assert api.EvalRequest().include_generated is False
+    batches = (("b", "a"), ("c",))
+    request = api.EvalRequest(batches=batches, include_generated=True)
+    assert request.batches == batches and request.include_generated is True
+    assert get_type_hints(api.EvalRequest) == {
+        "batches": tuple[tuple[str, ...], ...],
+        "include_generated": bool,
+    }
+
+
+@pytest.mark.parametrize(
+    "batches", [[], [("a",)], ("a",), (["a"],), ((1,),), ((True,),)]
+)
+def test_eval_request_rejects_malformed_nested_tuples(batches: object) -> None:
+    request_type = _interfaces().EvalRequest
+    with pytest.raises(ValueError, match="batch|tuple|str|ID"):
+        request_type(batches=batches)
+
+
+def test_new_public_types_and_removed_probe_mode() -> None:
+    api = _interfaces()
+    assert "ProbeMode" not in api.__all__
+    for name in ("BatchLoss", "EvalRequest", "LearnerPlan", "RollbackOptimizerInit"):
+        assert name in api.__all__
+    assert {item.value for item in api.LearnerPlan} == {
+        "rollback",
+        "persistent",
+        "measure_then_persist",
+    }
+    assert {item.value for item in api.RollbackOptimizerInit} == {"carry", "fresh"}
+
+
+def test_grouped_loss_annotations_and_flat_step_v2_accounting() -> None:
+    api = _interfaces()
+    for record in (api.ProbeArtifacts, api.StepEvent):
+        hints = get_type_hints(record)
+        assert hints["pre_eval_losses"] == hints["post_eval_losses"]
+        annotation = hints["pre_eval_losses"]
+        assert get_origin(annotation) is dict
+        key, group = get_args(annotation)
+        assert key is str and get_origin(group) is tuple
+        assert get_args(group) == (api.BatchLoss, Ellipsis)
+    annotation = get_type_hints(api.GenerationSpec)["evals"]
+    assert get_origin(annotation) is dict
+    assert get_args(annotation) == (str, api.EvalRequest)
+    assert "eval_example_ids" not in get_type_hints(api.GenerationSpec)
+    with pytest.raises(TypeError, match="eval_example_ids"):
+        api.GenerationSpec("removed", 1, eval_example_ids=())
+    event = api.StepEvent(
+        0,
+        "spec",
+        api.SignalResult(1.0),
+        measure_learner_flops=12.0,
+        update_learner_flops=None,
+        persistent_learner_steps=2,
+        pre_eval_losses={"buffer": (api.BatchLoss(6.0, 2),)},
+        post_eval_losses={"buffer": ()},
+    )
+    assert event.schema_version == 2
+    assert event.measure_learner_flops == 12.0
+    assert event.update_learner_flops is None
+    assert event.persistent_learner_steps == 2
+    assert event.pre_eval_losses["buffer"][0].mean == 3.0
+    assert event.post_eval_losses == {"buffer": ()}
+    hints = get_type_hints(api.StepEvent)
+    assert (
+        hints["measure_learner_flops"] == hints["update_learner_flops"] == float | None
+    )
+    assert hints["persistent_learner_steps"] is int

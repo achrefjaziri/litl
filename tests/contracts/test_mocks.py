@@ -63,8 +63,13 @@ def examples() -> tuple[Example, ...]:
     )
 
 
-def eval_batches() -> dict[str, tuple[Example, ...]]:
-    return {"validation": examples()}
+def _batch_losses(mean: float) -> Any:
+    batch_loss = importlib.import_module("litl.core.interfaces").BatchLoss
+    return (batch_loss(mean * 2, 2),)
+
+
+def eval_batches() -> dict[str, Any]:
+    return {"validation": (examples(),)}
 
 
 def context() -> LoopContext:
@@ -73,8 +78,8 @@ def context() -> LoopContext:
 
 def artifacts() -> ProbeArtifacts:
     return ProbeArtifacts(
-        {"validation": 1.0},
-        {"validation": 0.5},
+        {"validation": _batch_losses(1.0)},
+        {"validation": _batch_losses(0.5)},
         (1.0, 0.75),
         {"spectrum": np.array([0.25, 0.5])},
         learner_steps=2,
@@ -201,10 +206,11 @@ class MockLearner:
         self,
         examples: tuple[Example, ...],
         *,
-        eval_batches: dict[str, tuple[Example, ...]],
+        eval_batches: dict[str, Any],
         request: ArtifactRequest,
         steps: int,
         seed: int,
+        optimizer_init: Any = "carry",
     ) -> ProbeArtifacts:
         saved, control = self.weights.copy(), self.state_dict()
         try:
@@ -223,7 +229,7 @@ class MockLearner:
         self,
         examples: tuple[Example, ...],
         *,
-        eval_batches: dict[str, tuple[Example, ...]],
+        eval_batches: dict[str, Any],
         request: ArtifactRequest,
         steps: int,
         seed: int,
@@ -232,17 +238,22 @@ class MockLearner:
         curve: list[float] = []
         hook_results: dict[str, Any] = {}
 
-        def evaluate() -> dict[str, float]:
+        def evaluate() -> Any:
+            batch_loss = importlib.import_module("litl.core.interfaces").BatchLoss
             return {
-                name: float(
-                    np.mean(
-                        [
-                            np.sum((self.weights - e.payload["features"]) ** 2)
-                            for e in batch
-                        ]
+                name: tuple(
+                    batch_loss(
+                        float(
+                            sum(
+                                np.sum((self.weights - e.payload["features"]) ** 2)
+                                for e in batch
+                            )
+                        ),
+                        len(batch),
                     )
+                    for batch in batches
                 )
-                for name, batch in eval_batches.items()
+                for name, batches in eval_batches.items()
             }
 
         rng = np.random.default_rng(seed)
@@ -326,8 +337,10 @@ class MockSignal:
         return ArtifactRequest(pre_eval_losses=True, post_eval_losses=True)
 
     def compute(self, artifacts: ProbeArtifacts, ctx: LoopContext) -> SignalResult:
-        gain = sum(artifacts.pre_eval_losses.values()) - sum(
-            artifacts.post_eval_losses.values()
+        pre: Any = artifacts.pre_eval_losses
+        post: Any = artifacts.post_eval_losses
+        gain = sum(b.mean for group in pre.values() for b in group) - sum(
+            b.mean for group in post.values() for b in group
         )
         return SignalResult(
             float(gain),
@@ -483,7 +496,7 @@ def corrupt_numpy_rng(learner: MockLearner, rng: np.random.Generator) -> float:
 
 class ImpureSignal(MockSignal):
     def compute(self, artifacts: ProbeArtifacts, ctx: LoopContext) -> SignalResult:
-        artifacts.pre_eval_losses["validation"] += 1.0
+        artifacts.pre_eval_losses["validation"] = _batch_losses(100.0)
         return super().compute(artifacts, ctx)
 
 
@@ -518,6 +531,7 @@ def test_hook_rejects_corruption(
 
 
 def test_failing_hook_rejects_leaked_handles(monkeypatch: pytest.MonkeyPatch) -> None:
+    _batch_losses(1.0)  # Missing records must fail before the negative assertion.
     contract = TestLearner()
     monkeypatch.setattr(contract, "make_learner", UncleanLearner)
     with pytest.raises(AssertionError, match="Failing hook leaked handles"):
@@ -627,6 +641,7 @@ for name in litl.testing.__all__:
 
 
 def test_failing_hook_must_raise(monkeypatch: pytest.MonkeyPatch) -> None:
+    _batch_losses(1.0)  # The contract catches hook errors, including missing APIs.
     contract = TestLearner()
     monkeypatch.setattr(contract, "make_failing_hook", isolation_spec)
     with pytest.raises(AssertionError, match="swallowed or never ran"):
@@ -938,12 +953,18 @@ def test_learner_protocol_exposes_explicit_verbs_and_plain_control_state() -> No
         hints = get_type_hints(method)
         assert hints["return"] is ProbeArtifacts
         assert hints["examples"] == tuple[Example, ...]
-        assert hints["eval_batches"] == dict[str, tuple[Example, ...]]
+        assert hints["eval_batches"] == dict[str, tuple[tuple[Example, ...], ...]]
         assert hints["request"] is ArtifactRequest
         assert hints["seed"] is int
         assert {"steps", "seed", "request", "eval_batches"} <= set(
             inspect.signature(method).parameters
         )
+    probe = inspect.signature(Learner.probe)
+    initialization = interfaces.RollbackOptimizerInit
+    assert get_type_hints(Learner.probe)["optimizer_init"] is initialization
+    assert probe.parameters["optimizer_init"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert probe.parameters["optimizer_init"].default is initialization.CARRY
+    assert "optimizer_init" not in inspect.signature(Learner.train_step).parameters
     learner = MockLearner()
     assert not hasattr(learner, "mode")
     assert isinstance(learner, Learner)
@@ -1099,6 +1120,7 @@ def test_probe_contract_rejects_control_state_leak(
 def test_exceptional_probe_contract_checks_weights_and_control_rollback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _batch_losses(1.0)  # Require valid artifacts before exercising failed cleanup.
     contract = TestLearner()
     learner = MockLearner()
     monkeypatch.setattr(learner, "_reset", lambda weights: None)

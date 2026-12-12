@@ -70,6 +70,22 @@ PARAMS = {
 }
 
 
+def _replay_ids(spec: Any) -> tuple[str, ...]:
+    request_type = importlib.import_module("litl.core.interfaces").EvalRequest
+    batches = spec.evals["buffer"].batches
+    ids: tuple[str, ...] = batches[0] if batches else ()
+    assert spec.evals == {"buffer": request_type(batches=(ids,) if ids else ())}
+    return ids
+
+
+def _group_losses(groups: dict[str, Any], mean: float) -> Any:
+    batch_loss = importlib.import_module("litl.core.interfaces").BatchLoss
+    return {
+        name: tuple(batch_loss(mean * len(batch), len(batch)) for batch in batches)
+        for name, batches in groups.items()
+    }
+
+
 def _optimizer(**overrides: Any) -> Optimizer:
     # Deferred until test execution: missing production code must not break collection.
     module = importlib.import_module("litl.optimizers.reinforce")
@@ -321,7 +337,7 @@ def test_directive_metadata_reports_retained_buffer_size_when_replay_is_disabled
         "buffer_size": expected_size,
     }
     assert type(directive.metadata["buffer_size"]) is float
-    assert optimizer.ask(LoopContext(1, 18)).eval_example_ids == ()
+    assert _replay_ids(optimizer.ask(LoopContext(1, 18))) == ()
 
 
 @pytest.mark.parametrize("decay,expected", [(0.0, (4.0, -2.0)), (1.0, (4.0, 2.0))])
@@ -370,9 +386,9 @@ def test_fifo_sampling_is_local_deterministic_and_does_not_mutate_state() -> Non
     assert isinstance(first, GenerationSpec)
     assert type(first.id) is str and first.id
     assert first.n == 2 and first.conditioning is None
-    assert first.eval_example_ids == ()
+    assert _replay_ids(first) == ()
     _tell(optimizer, 0, 4.0, ("a", "b"))
-    assert set(optimizer.ask(LoopContext(1, 18)).eval_example_ids) == {"a", "b"}
+    assert set(_replay_ids(optimizer.ask(LoopContext(1, 18)))) == {"a", "b"}
     _tell(optimizer, 1, 2.0, ("c", "d"))
     assert optimizer.state_dict()["buffer_ids"] == ["b", "c", "d"]
     before = deepcopy(optimizer.state_dict())
@@ -381,7 +397,7 @@ def test_fifo_sampling_is_local_deterministic_and_does_not_mutate_state() -> Non
         ctx = LoopContext(2, seed)
         expected = tuple(random.Random(seed).sample(["b", "c", "d"], 2))
         spec = optimizer.ask(ctx)
-        assert spec.n == 2 and spec.eval_example_ids == expected
+        assert spec.n == 2 and _replay_ids(spec) == expected
         assert optimizer.ask(ctx) == spec
     assert dumps_plain((random.getstate(), np.random.get_state())) == rng_before
     assert optimizer.state_dict() == before
@@ -395,7 +411,7 @@ def test_sampling_caps_at_available_ids() -> None:
     optimizer = _optimizer(buffer_sample_size=20)
     _tell(optimizer, 0, 1.0, ("a", "b"))
     spec = optimizer.ask(LoopContext(1, 19))
-    assert spec.eval_example_ids == tuple(random.Random(19).sample(["a", "b"], 2))
+    assert _replay_ids(spec) == tuple(random.Random(19).sample(["a", "b"], 2))
 
 
 @pytest.mark.parametrize(
@@ -405,7 +421,7 @@ def test_buffer_disable_modes(overrides: dict[str, Any]) -> None:
     optimizer = _optimizer(**overrides)
     for step in range(3):
         spec = optimizer.ask(LoopContext(step, 17 + step))
-        assert spec.eval_example_ids == ()
+        assert _replay_ids(spec) == ()
         assert optimizer.tell(spec, (f"id-{step}",), SignalResult(2.0)) is not None
     if overrides.get("buffer_size") == 0 or overrides.get("nobuffer"):
         assert optimizer.state_dict()["buffer_ids"] == []
@@ -416,7 +432,7 @@ def test_frozengen_updates_control_state_but_returns_no_directive() -> None:
     assert _tell(optimizer, 0, 4.0, ("a", "b")) is None
     assert optimizer.state_dict()["baseline"] == 2.0
     assert optimizer.state_dict()["buffer_ids"] == ["a", "b"]
-    assert set(optimizer.ask(LoopContext(1, 18)).eval_example_ids) == {"a", "b"}
+    assert set(_replay_ids(optimizer.ask(LoopContext(1, 18)))) == {"a", "b"}
     assert _tell(optimizer, 1, 2.0, ("c",)) is None
     assert optimizer.state_dict()["baseline"] == 2.0
 
@@ -566,7 +582,7 @@ class _Learner:
 
     def __init__(self) -> None:
         self.weight = 0.0
-        self.batches: list[dict[str, tuple[Example, ...]]] = []
+        self.batches: list[dict[str, Any]] = []
 
     def evaluate(self, examples: tuple[Example, ...]) -> EvalResult:
         return EvalResult(self.weight, tuple(self.weight for _ in examples), 0.0)
@@ -575,10 +591,11 @@ class _Learner:
         self,
         examples: tuple[Example, ...],
         *,
-        eval_batches: dict[str, tuple[Example, ...]],
+        eval_batches: dict[str, Any],
         request: ArtifactRequest,
         steps: int,
         seed: int,
+        optimizer_init: Any = "carry",
     ) -> ProbeArtifacts:
         raise AssertionError("Stateful integration must call train_step")
 
@@ -586,7 +603,7 @@ class _Learner:
         self,
         examples: tuple[Example, ...],
         *,
-        eval_batches: dict[str, tuple[Example, ...]],
+        eval_batches: dict[str, Any],
         request: ArtifactRequest,
         steps: int,
         seed: int,
@@ -595,8 +612,8 @@ class _Learner:
         self.batches.append(deepcopy(eval_batches))
         self.weight += sum(float(e.payload["value"]) for e in examples) / 16.0
         return ProbeArtifacts(
-            pre_eval_losses={name: self.weight + 1.0 for name in eval_batches},
-            post_eval_losses={name: self.weight for name in eval_batches},
+            pre_eval_losses=_group_losses(eval_batches, self.weight + 1.0),
+            post_eval_losses=_group_losses(eval_batches, self.weight),
             train_loss_curve=(self.weight,),
             flops=24.0,
             learner_steps=steps,
@@ -694,8 +711,8 @@ def test_three_step_driver_resolves_buffer_updates_and_resumes_bit_exactly(
     full = _run(tmp_path / "full", 3)
     assert full.driver.run().completed_steps == 3
     assert len(full.source.updates) == 3
-    assert full.learner.batches[0] == {}
-    assert full.source.specs[0].eval_example_ids == ()
+    assert full.learner.batches[0] == {"buffer": ()}
+    assert _replay_ids(full.source.specs[0]) == ()
     for step, (spec, batches, update, event) in enumerate(
         zip(
             full.source.specs,
@@ -715,11 +732,12 @@ def test_three_step_driver_resolves_buffer_updates_and_resumes_bit_exactly(
             "buffer_size": (2.0, 3.0, 3.0)[step],
         }
         if step:
-            assert tuple(e.id for e in batches["buffer"]) == spec.eval_example_ids
-            assert batches["buffer"] == full.driver.store.get_by_ids(
-                spec.eval_example_ids
+            assert tuple(e.id for e in batches["buffer"][0]) == _replay_ids(spec)
+            assert batches["buffer"][0] == full.driver.store.get_by_ids(
+                _replay_ids(spec)
             )
-            assert len(batches["buffer"]) == 2
+            assert len(batches["buffer"]) == 1
+            assert len(batches["buffer"][0]) == 2
 
     interrupted = _run(tmp_path / "resumed", 1)
     checkpoint = interrupted.driver.run().last_checkpoint
