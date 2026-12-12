@@ -19,12 +19,12 @@ recipe, or paired-run/GPU result is introduced in Commit 1.
 | Item | Pinned upstream behavior | litl status / comparison boundary | Classification |
 | --- | --- | --- | --- |
 | Experiment defaults | `H=6000`, `S=10`, `batch_size=32`, `seq_len=512`, `lr_learner=1e-5`, `lr_generator=1e-6`, `tau=1.0`, `beta=0.99`, `sample_from_buffer=16`, `seed=42`, empty prompt. | Reproduce resolved defaults in future parity configuration; the four-step CPU smoke deliberately uses small sizes. Generation size belongs to the optimizer; update count belongs to `loop.probe_steps`. | planned parity target (Commits 2–4) |
-| Reward evaluation population and reduction | Sample whole historical batches without replacement, append the current batch, average the mean causal losses of those batches, then subtract post-training loss from pre-training loss. | Current smoke sums named evaluation loss drops and has zero reward with empty replay. Commit 2 supports grouped requests and optional generated-batch inclusion. The plugin's upstream batch-mean reduction remains pending. | planned parity target (Commits 2–4) |
-| Temporary reward learner | Deep-copy learner weights; use fresh AdamW with `weight_decay=0.01`; take `S` updates for the reward, then discard the copy. | Commit 2 supports `rollback_optimizer=fresh` with isolated temporary AdamW; carried moments remain the default. Matching upstream optimizer configuration and sequence semantics remains pending. | planned parity target (Commits 2–4) |
+| Reward evaluation population and reduction | Sample whole historical batches without replacement, append the current batch, average the mean causal losses of those batches, then subtract post-training loss from pre-training loss. | Current smoke sums named evaluation loss drops and has zero reward with empty replay. Commit 2 supports grouped requests and optional generated-batch inclusion. Commit 3 adds `batch_mean_pooled` and configurable current-batch inclusion. | planned parity target (Commits 2–4) |
+| Temporary reward learner | Deep-copy learner weights; use fresh AdamW with `weight_decay=0.01`; take `S` updates for the reward, then discard the copy. | Commit 2 supports `rollback_optimizer=fresh` with isolated temporary AdamW; carried moments remain the default. Commit 3 supplies completion-only sequence semantics; paired configuration verification remains pending. | planned parity target (Commits 2–4) |
 | Persistent learner and update order | Compute reward first, then take `S` persistent learner updates, update generator using `reward - old_baseline`, update EMA, and append current tokens to replay. | Commit 2 supports `learner_plan=measure_then_persist` with separate deterministic seeds and split compute accounting. Baseline arithmetic agrees for a supplied scalar reward; end-to-end upstream parity remains pending. | planned parity target (Commits 2–4) |
-| Replay sampling unit | `Buffer(maxlen=None)` stores tensors for entire generated batches; `sample_from_buffer=16` counts batches at world size 1. | Phase 0 replay stores bounded individual IDs. Preserve whole-batch grouping/sampling for parity before interpreting buffer settings as upstream equivalents. | planned parity target (Commits 2–4) |
-| Generator objective, token boundaries, and modes | Generation conditions on EOS for an empty prompt and returns only `seq_len` sampled tokens. REINFORCE averages next-token log-probabilities over returned tokens, runs in train mode, clips at 1.0, and uses AdamW with weight decay 0.01. | Current HFSource retains prompt tokens, sums completion log-probabilities per example and averages over examples, disables dropout during recomputation, and applies recorded temperature. Exact upstream objective/boundaries/mode at `tau=1` remain pending. | planned parity target (Commits 2–4) |
-| Sampling and ablations | Untruncated full-softmax sampling with temperature; `frozengen.yaml` sets `freeze_generator=true`; `nobuffer.yaml` sets `reward_mode=no_buffer` and evaluates current tokens. | Full-softmax provenance and frozen-generator updates are supported. Current-batch-only no-buffer reward fidelity remains pending. Non-unit-temperature comparisons must declare policy/objective treatment. | planned parity target (Commits 2–4) |
+| Replay sampling unit | `Buffer(maxlen=None)` stores tensors for entire generated batches; `sample_from_buffer=16` counts batches at world size 1. | Commit 3 adds whole-batch FIFO replay with unbounded capacity when `buffer_size=None`; example replay remains the default. | planned parity target (Commits 2–4) |
+| Generator objective, token boundaries, and modes | Generation conditions on EOS for an empty prompt and returns only `seq_len` sampled tokens. REINFORCE averages next-token log-probabilities over returned tokens, runs in train mode, clips at 1.0, and uses AdamW with weight decay 0.01. | Current HFSource retains prompt tokens, sums completion log-probabilities per example and averages over examples, disables dropout during recomputation, and applies recorded temperature. Commit 3 adds `epigen_upstream` train-mode completion-only token-mean updates and fixed-length generation; paired verification at `tau=1` remains pending. | planned parity target (Commits 2–4) |
+| Sampling and ablations | Untruncated full-softmax sampling with temperature; `frozengen.yaml` sets `freeze_generator=true`; `nobuffer.yaml` sets `reward_mode=no_buffer` and evaluates current tokens. | Full-softmax provenance and frozen-generator updates are supported. Commit 3 supports current-batch-only no-buffer requests and frozen-generator metrics. Non-unit-temperature comparisons must declare policy/objective treatment. | planned parity target (Commits 2–4) |
 | FP32 trainable master weights | `GPT2LMHeadModel.from_pretrained` and `GPT2Config()` construction use the standard FP32 default; the pinned training/reward code supplies no reduced-precision dtype, casts, or autocast. FP32 default confirmed by code inspection, not a GPU experiment. | Phase 0 enforces `dtype="float32"` for both trainable roles and rejects 16-bit master weights. The restriction is a deliberate API policy; FP32 itself matches upstream's default. | deliberate litl deviation |
 | Randomness | Seed global Torch, NumPy, and Python streams with `seed + rank`; sampling consumes those streams. | Source/learner preserve caller RNGs; optimizer and hooks use local/scoped streams. Paired comparisons must explicitly control inputs and RNG alignment instead of assuming seed equality gives identical trajectories. | deliberate litl deviation |
 | Slot boundaries | Upstream functions exchange Torch models and token tensors directly. | Slots exchange plain Python, NumPy, or Pydantic values. No raw framework tensors cross boundaries. | deliberate litl deviation |
@@ -48,7 +48,7 @@ sampling/RNG alignment, and numerical tolerances for a world-size-1 paired run
 of 20–50 steps. Compare per-step rewards, buffer losses, and generator objective.
 Only after that passes, run the four-GPU memory/reward/resume health soak.
 FineWeb perplexity and frozen-generator comparisons are diagnostics; a short-seed
-baseline win is not a gate. Both gates remain pending after Commit 2.
+baseline win is not a gate. Both gates remain pending after Commit 3; local unit verification is not a paired upstream or GPU result.
 
 ## Commit 2 contract boundary
 
@@ -60,8 +60,13 @@ persistent updates, and measurement followed by persistence;
 budgets include both phases. Fresh probes preserve persistent optimizer moments.
 
 These contracts enable later fidelity work but do not establish parity.
-Epiplexity still sums token-weighted named-group loss drops; REINFORCE still
-samples individual replay IDs and does not request the generated batch. Empty
-replay contributes zero. Batch-mean pooling, whole-batch replay, HFSource
-objective profiles, HFLearner sequence views, 124M recipes, and paired upstream
-comparisons remain deferred. Cache-hit FLOPs retain logical-work accounting.
+The original key-sum/example-replay defaults remain available. Commit 3 adds
+batch-mean pooling, whole-batch replay, generated-batch inclusion, upstream source
+objectives, and completion-only learner views. The upstream objective uses raw
+logits (unit-temperature objective), advantage-weighted token sums divided by all
+completion next-token targets, and isolated seeded dropout. Non-unit sampling
+temperatures require an explicit comparison-policy declaration. Tokenizer content
+fingerprints guard token compatibility; revision pins and gradient checkpointing
+are supported by both HF roles. Local verification status is in PROGRESS.
+124M recipes, paired upstream comparisons, and GPU gates remain deferred.
+Cache-hit FLOPs retain logical-work accounting.

@@ -375,21 +375,17 @@ def _assert_artifacts(
         )
         generated_count += len(row["generated_ids"])
         metrics = row["optimizer_metrics"]
-        if frozen:
-            assert metrics == {}
-        else:
-            assert set(metrics) == {"baseline", "advantage", "buffer_size"}
-            assert all(
-                type(value) is float and math.isfinite(value)
-                for value in metrics.values()
-            )
-            assert metrics["baseline"].hex() == baseline.hex()
-            assert metrics["advantage"].hex() == (signal["value"] - baseline).hex()
-            assert metrics["buffer_size"] == float(
-                min(generated_count, recipe.optimizer.params["buffer_size"])
-            )
-            if row["step"] == 0:
-                assert metrics["baseline"] == metrics["advantage"] == 0.0
+        assert set(metrics) == {"baseline", "advantage", "buffer_size"}
+        assert all(
+            type(value) is float and math.isfinite(value) for value in metrics.values()
+        )
+        assert metrics["baseline"].hex() == baseline.hex()
+        assert metrics["advantage"].hex() == (signal["value"] - baseline).hex()
+        assert metrics["buffer_size"] == float(
+            min(generated_count, recipe.optimizer.params["buffer_size"])
+        )
+        if row["step"] == 0:
+            assert metrics["baseline"] == metrics["advantage"] == 0.0
         baseline = decay * baseline + (1.0 - decay) * signal["value"]
         if row["step"] > 0:
             assert "buffer" in pre, "Replay must produce measurable loss drops"

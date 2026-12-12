@@ -1039,3 +1039,430 @@ def test_restore_rejects_invalid_adamw_without_mutating_live_state(
                 after.path / "optimizer.pt", map_location="cpu", weights_only=True
             ),
         )
+
+
+def test_upstream_profile_schema_defaults_without_backends(
+    hf_module: ModuleType,
+) -> None:
+    schema = hf_module.HFSourceConfig
+    values = schema.model_validate({"model": "offline/local"}).model_dump()
+    assert {
+        key: values.get(key)
+        for key in ("objective", "stop_on_eos", "revision", "gradient_checkpointing")
+    } == {
+        "objective": "recorded_policy",
+        "stop_on_eos": True,
+        "revision": None,
+        "gradient_checkpointing": False,
+    }
+    configured = schema.model_validate(
+        {
+            "model": "offline/local",
+            "objective": "epigen_upstream",
+            "stop_on_eos": False,
+            "revision": "pinned-revision",
+            "gradient_checkpointing": True,
+        }
+    )
+    assert configured.objective == "epigen_upstream"
+    assert configured.stop_on_eos is False
+    assert configured.revision == "pinned-revision"
+    assert configured.gradient_checkpointing is True
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("objective", "unknown"),
+        ("objective", None),
+        ("revision", 123),
+    ],
+)
+def test_upstream_profile_schema_rejects_invalid_values(
+    hf_module: ModuleType,
+    field: str,
+    value: Any,
+) -> None:
+    schema = hf_module.HFSourceConfig
+    # Prove the field exists first; extra_forbidden is not field validation.
+    schema.model_validate(
+        {
+            "model": "offline/local",
+            "objective": "epigen_upstream",
+            "revision": "revision-a",
+        }
+    )
+    with pytest.raises(ValidationError, match=field):
+        schema.model_validate({"model": "offline/local", field: value})
+
+
+def test_revision_participates_in_resolved_recipe_and_cache_identity(
+    hf_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litl.core.cache import make_cache_key
+
+    monkeypatch.setattr(
+        metadata, "entry_points", lambda **kwargs: metadata.EntryPoints(())
+    )
+    registry = PluginRegistry()
+    registry.register(SlotKind.SOURCE, "hf", hf_module.HFSource)
+    for kind in (SlotKind.LEARNER, SlotKind.SIGNAL, SlotKind.OPTIMIZER):
+        registry.register(kind, "schema-only", SchemaOnlyPlugin)
+    hashes, keys = [], []
+    for revision in (None, "revision-a", "revision-b"):
+        recipe = RecipeConfig.model_validate(
+            {
+                "name": "revision-identity",
+                "loop": {},
+                "budget": {"max_steps": 1},
+                "source": {
+                    "type": "hf",
+                    "params": {"model": "offline/model", "revision": revision},
+                },
+                "learner": {"type": "schema-only"},
+                "signal": {"type": "schema-only"},
+                "optimizer": {"type": "schema-only"},
+            }
+        )
+        resolved = validate_recipe(recipe, registry).resolved_recipe()
+        assert resolved.source.params["revision"] == revision
+        hashes.append(resolved.canonical_hash())
+        keys.append(
+            make_cache_key(
+                component_type="hf",
+                cache_version="1",
+                canonical_config=resolved.source.model_dump(mode="json"),
+                input_hashes=(),
+                seed=17,
+            )
+        )
+    assert len(set(hashes)) == len(set(keys)) == 3
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("stop_on_eos", [False, True])
+def test_eos_profile_preserves_lossless_tokens_and_tokenizer_identity(
+    source_factory: Callable[..., SourceHarness],
+    tiny_gpt2: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stop_on_eos: bool,
+) -> None:
+    torch = _backend("torch")
+    # Enable an actual EOS in both model and tokenizer, keeping PAD distinct.
+    config_path = tiny_gpt2 / "config.json"
+    config = json.loads(config_path.read_text())
+    config["eos_token_id"] = 3
+    config_path.write_text(json.dumps(config))
+    generation_path = tiny_gpt2 / "generation_config.json"
+    generation = json.loads(generation_path.read_text())
+    generation["eos_token_id"] = 3
+    generation_path.write_text(json.dumps(generation))
+    tokenizer = _backend("transformers").AutoTokenizer.from_pretrained(tiny_gpt2)
+    tokenizer.eos_token = "t3"
+    tokenizer.save_pretrained(tiny_gpt2)
+    tokenizer = _backend("transformers").AutoTokenizer.from_pretrained(tiny_gpt2)
+    harness = source_factory(stop_on_eos=stop_on_eos, max_new_tokens=5)
+    original_generate = harness.model.generate
+    raw: list[list[int]] = []
+
+    def generate(*args: Any, **kwargs: Any) -> Any:
+        output = original_generate(*args, **kwargs)
+        raw.extend(output.tolist())
+        return output
+
+    def force_eos(module: Any, args: Any, output: Any) -> Any:
+        logits = torch.full_like(output, -float("inf"))
+        logits[..., 3] = 0.0
+        return logits
+
+    monkeypatch.setattr(harness.model, "generate", generate)
+    handle = harness.model.lm_head.register_forward_hook(force_eos)
+    try:
+        generated = harness.source.generate(_spec(), seed=17)
+    finally:
+        handle.remove()
+    count = 1 if stop_on_eos else 5
+    assert generated.generated_tokens == 2 * count
+    assert len(raw) == len(generated.examples) == 2
+    for example, tokens in zip(generated.examples, raw, strict=True):
+        assert example.payload["token_ids"] == tokens == [4, 5, 6] + [3] * count
+        assert example.payload["prompt_len"] == 3
+        assert example.payload["tokenizer_id"] == importlib.import_module(
+            "litl.sources.hf"
+        )._tokenizer_fingerprint(tokenizer)
+        assert len(example.payload["tokenizer_id"]) == 64
+        assert int(example.payload["tokenizer_id"], 16) >= 0
+        _assert_plain(example.payload)
+
+
+def _upstream_examples() -> tuple[Example, ...]:
+    return tuple(
+        Example(
+            f"upstream-{i}",
+            {"token_ids": tokens, "prompt_len": 3},
+            Provenance("fixture", 17, SamplingParams()),
+        )
+        for i, tokens in enumerate(
+            ([4, 5, 6, 9, 10, 11, 12], [20, 21, 22, 30, 31, 32, 33])
+        )
+    )
+
+
+def _seeded_update(
+    examples: tuple[Example, ...], advantages: tuple[float, ...], seed: int
+) -> WeightUpdate:
+    # Runtime lookup lets tests collect/type-check before the new field exists.
+    record = importlib.import_module("litl.core.interfaces").WeightUpdate
+    return cast(WeightUpdate, record(examples, advantages, seed=seed))
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("unequal_lengths", [False, True])
+def test_upstream_objective_matches_completion_token_mean_loss_and_gradients(
+    source_factory: Callable[..., SourceHarness],
+    monkeypatch: pytest.MonkeyPatch,
+    unequal_lengths: bool,
+) -> None:
+    torch = _backend("torch")
+    harness = source_factory(objective="epigen_upstream", max_grad_norm=1e6)
+    oracle = deepcopy(harness.model)
+    oracle.train()
+    examples, advantages = _upstream_examples(), (1.25, -0.5)
+    if unequal_lengths:
+        examples = (
+            examples[0],
+            replace(
+                examples[1],
+                payload={
+                    **examples[1].payload,
+                    "token_ids": examples[1].payload["token_ids"][:-1],
+                },
+            ),
+        )
+    losses = []
+    total_targets = 0
+    for example, advantage in zip(examples, advantages, strict=True):
+        # Slice BEFORE forwarding: no prompt context or prompt->completion target.
+        ids = torch.tensor([example.payload["token_ids"][3:]], dtype=torch.long)
+        logits = oracle(input_ids=ids[:, :-1], use_cache=False).logits
+        selected = logits.log_softmax(-1).gather(-1, ids[:, 1:, None]).squeeze(-1)
+        losses.append(-advantage * selected.sum())
+        total_targets += selected.numel()
+    loss = torch.stack(losses).sum() / total_targets
+    loss.backward()
+    expected = {name: p.grad.detach().clone() for name, p in oracle.named_parameters()}
+    observed: dict[str, Any] = {}
+    original_step = torch.optim.AdamW.step
+
+    def step(optimizer: Any, *args: Any, **kwargs: Any) -> Any:
+        assert harness.model.training, (
+            "Upstream gradient recomputation runs in train mode"
+        )
+        observed.update(
+            {
+                name: p.grad.detach().clone()
+                for name, p in harness.model.named_parameters()
+            }
+        )
+        return original_step(optimizer, *args, **kwargs)
+
+    monkeypatch.setattr(torch.optim.AdamW, "step", step)
+    before = _weights(harness.model)
+    result = harness.source.update_weights(_seeded_update(examples, advantages, 91))
+    assert result.metrics["loss"] == pytest.approx(float(loss.detach()), abs=1e-6)
+    assert observed.keys() == expected.keys()
+    for name in expected:
+        torch.testing.assert_close(
+            observed[name],
+            expected[name],
+            atol=1e-6,
+            rtol=1e-5,
+            msg=lambda message, name=name: f"{name}: {message}",
+        )
+    assert any(
+        not torch.equal(before[name], value)
+        for name, value in harness.model.state_dict().items()
+    )
+
+
+@pytest.mark.torch
+def test_upstream_dropout_uses_update_seed_and_preserves_global_cpu_rng(
+    source_factory: Callable[..., SourceHarness],
+    tiny_gpt2: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = _backend("torch")
+    config_path = tiny_gpt2 / "config.json"
+    config = json.loads(config_path.read_text())
+    config.update(resid_pdrop=0.1, embd_pdrop=0.1, attn_pdrop=0.1)
+    config_path.write_text(json.dumps(config))
+
+    def run_case(
+        seed: int, force_eval: bool
+    ) -> tuple[Any, dict[str, Any], dict[str, Any]]:
+        harness = source_factory(objective="epigen_upstream", max_grad_norm=1e6)
+        assert any(
+            isinstance(m, torch.nn.Dropout) and m.p == 0.1
+            for m in harness.model.modules()
+        )
+        gradients: dict[str, Any] = {}
+        modes = []
+        original_step = torch.optim.AdamW.step
+        original_forward = harness.model.forward
+
+        def forward(*args: Any, **kwargs: Any) -> Any:
+            if force_eval:
+                harness.model.eval()
+            modes.append(harness.model.training)
+            return original_forward(*args, **kwargs)
+
+        def step(optimizer: Any, *args: Any, **kwargs: Any) -> Any:
+            gradients.update(
+                {
+                    name: p.grad.detach().clone()
+                    for name, p in harness.model.named_parameters()
+                }
+            )
+            return original_step(optimizer, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(harness.model, "forward", forward)
+            patch.setattr(torch.optim.AdamW, "step", step)
+            rng = torch.get_rng_state().clone()
+            result = harness.source.update_weights(
+                _seeded_update(_upstream_examples(), (1.0, 1.0), seed)
+            )
+            assert torch.equal(torch.get_rng_state(), rng)
+        assert modes and all(mode is (not force_eval) for mode in modes)
+        return result.metrics["loss"], gradients, _weights(harness.model)
+
+    outcomes = [
+        run_case(seed, force_eval)
+        for seed, force_eval in ((91, False), (91, False), (92, False), (91, True))
+    ]
+    _assert_tensor_tree_equal(outcomes[0], outcomes[1])
+    for index in (2, 3):
+        assert outcomes[0][0] != outcomes[index][0]
+        for part in (1, 2):
+            assert any(
+                not torch.equal(outcomes[0][part][name], outcomes[index][part][name])
+                for name in outcomes[0][part]
+            )
+
+
+@pytest.mark.torch
+def test_source_gradient_checkpointing_generates_and_updates(
+    source_factory: Callable[..., SourceHarness],
+) -> None:
+    torch = _backend("torch")
+    harness = source_factory(gradient_checkpointing=True, objective="epigen_upstream")
+    assert harness.model.is_gradient_checkpointing
+    generated = harness.source.generate(_spec(), seed=17)
+    before = _weights(harness.model)
+    result = harness.source.update_weights(
+        _seeded_update(generated.examples, (1.0, 1.0), 91)
+    )
+    assert math.isfinite(result.metrics["loss"])
+    assert any(
+        not torch.equal(before[name], value)
+        for name, value in harness.model.state_dict().items()
+    )
+    assert harness.model.is_gradient_checkpointing
+
+
+@pytest.mark.torch
+def test_source_revision_forwarded_to_model_and_tokenizer(
+    source_factory: Callable[..., SourceHarness],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transformers = _backend("transformers")
+    calls: dict[str, list[Any]] = {"model": [], "tokenizer": []}
+    for name, cls in (
+        ("model", transformers.AutoModelForCausalLM),
+        ("tokenizer", transformers.AutoTokenizer),
+    ):
+        original = cls.from_pretrained
+
+        def load(
+            *args: Any, _name: str = name, _original: Any = original, **kwargs: Any
+        ) -> Any:
+            calls[_name].append(kwargs.get("revision"))
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(cls, "from_pretrained", load)
+    source_factory(revision="pinned-local-revision")
+    assert calls == {
+        "model": ["pinned-local-revision"],
+        "tokenizer": ["pinned-local-revision"],
+    }
+
+
+@pytest.mark.torch
+def test_tokenizer_fingerprint_matches_across_paths_and_rejects_changed_vocabulary(
+    source_factory: Callable[..., SourceHarness],
+    tiny_gpt2: Path,
+    tmp_path: Path,
+) -> None:
+    original = source_factory().source.generate(_spec(), seed=17)
+    relocated = tmp_path / "relocated"
+    shutil.copytree(tiny_gpt2, relocated)
+    copied = source_factory(model=str(relocated)).source.generate(_spec(), seed=17)
+    assert (
+        copied.examples[0].payload["tokenizer_id"]
+        == original.examples[0].payload["tokenizer_id"]
+    )
+    learner_module = importlib.import_module("litl.learners.hf")
+    learner = learner_module.HFLearner.from_config(
+        learner_module.HFLearnerConfig(model=str(relocated))
+    )
+    assert math.isfinite(learner.evaluate(original.examples).loss)
+    path = relocated / "tokenizer.json"
+    data = json.loads(path.read_text())
+    vocab = data["model"]["vocab"]
+    vocab["t4"], vocab["t5"] = vocab["t5"], vocab["t4"]
+    path.write_text(json.dumps(data))
+    changed = source_factory(model=str(relocated)).source.generate(_spec(), seed=17)
+    assert (
+        changed.examples[0].payload["tokenizer_id"]
+        != original.examples[0].payload["tokenizer_id"]
+    )
+    changed_learner = learner_module.HFLearner.from_config(
+        learner_module.HFLearnerConfig(model=str(relocated))
+    )
+    with pytest.raises(ValueError, match="tokenizer"):
+        changed_learner.evaluate(original.examples)
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("fail_forward", [False, True])
+def test_upstream_update_restores_each_module_mode_and_rng_on_every_exit(
+    source_factory: Callable[..., SourceHarness],
+    monkeypatch: pytest.MonkeyPatch,
+    fail_forward: bool,
+) -> None:
+    torch = _backend("torch")
+    harness = source_factory(objective="epigen_upstream")
+    modules = tuple(harness.model.modules())
+    for index, module in enumerate(modules):
+        module.training = bool(index % 2)
+    modes = tuple(module.training for module in modules)
+    weights = _weights(harness.model)
+    rng = torch.get_rng_state().clone()
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        assert all(module.training for module in modules)
+        torch.rand(3)
+        raise RuntimeError("injected upstream forward failure")
+
+    update = _seeded_update(_upstream_examples(), (1.0, 1.0), 91)
+    if fail_forward:
+        monkeypatch.setattr(harness.model, "forward", fail)
+        with pytest.raises(RuntimeError, match="injected upstream"):
+            harness.source.update_weights(update)
+        _assert_tensor_tree_equal(weights, _weights(harness.model))
+    else:
+        assert math.isfinite(harness.source.update_weights(update).metrics["loss"])
+    assert tuple(module.training for module in modules) == modes
+    assert torch.equal(torch.get_rng_state(), rng)
+    assert all(parameter.grad is None for parameter in harness.model.parameters())

@@ -1,17 +1,16 @@
-"""Grouped evaluation loss reduction and training-curve area.
+"""Loss-drop signals with key-sum or equally weighted batch-mean reduction.
 
-This implements LADDER's sum of named evaluation loss drops. It does not claim
-upstream EpiGen fidelity: upstream includes the current batch in its reward,
-whereas the current optimizer requests replay batches only. Empty replay has zero
-reward. Each named group uses its token-weighted mean before summing loss drops.
-Training AUC uses trapezoids with unit spacing, not an upstream hyperparameter.
+The default sums token-weighted named-group drops. Batch pooling gives each
+selected batch one vote; the optimizer controls replay/current-batch inclusion.
+Training AUC uses trapezoids with unit spacing. Paired upstream verification is
+separate from these local reduction contracts.
 """
 
 from __future__ import annotations
 
 import math
 from itertools import pairwise
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -54,12 +53,13 @@ def _group_mean(batches: tuple[BatchLoss, ...], name: str) -> float:
 
 
 class EpiplexitySignalConfig(BaseModel):
-    """Optionally select evaluation names; None sums every available loss drop."""
+    """Select evaluation names and reduction; None selects all available groups."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     # Resolved recipes serialize tuples as JSON lists; item types remain strict.
     eval_keys: tuple[str, ...] | None = Field(default=None, strict=False)
+    reduction: Literal["key_sum", "batch_mean_pooled"] = "key_sum"
 
     @field_validator("eval_keys")
     @classmethod
@@ -102,8 +102,9 @@ class EpiplexitySignal:
     def compute(self, artifacts: ProbeArtifacts, ctx: LoopContext) -> SignalResult:
         """Return signed loss reduction and unit-spaced trapezoidal curve AUC.
 
-        Matching empty evaluation maps or absent selected names yield zero
-        reward. A single training loss spans no interval and has zero AUC.
+        Matching empty evaluation maps or present empty groups yield zero
+        reward. Absent explicitly selected names fail loudly. A single training
+        loss spans no interval and has zero AUC.
         Diagnostics copy the complete training curve into a plain list. Missing
         curves, mismatched maps, and non-finite inputs or results raise ValueError
         without mutating inputs.
@@ -115,17 +116,37 @@ class EpiplexitySignal:
             raise ValueError("Pre/post evaluation losses must have matching keys")
         if any(not isinstance(key, str) for key in pre):
             raise ValueError("Evaluation loss keys must be strings")
+        if self._config.eval_keys is not None:
+            missing = set(self._config.eval_keys) - pre.keys()
+            if missing:
+                raise ValueError(
+                    f"Missing selected evaluation keys: {sorted(missing)!r}"
+                )
         curve = artifacts.train_loss_curve
         if type(curve) is not tuple or not curve:
             raise ValueError("train_loss_curve must be a nonempty tuple of losses")
         losses = tuple(_finite(value, "Training loss") for value in curve)
         drops = []
+        pre_means: list[float] = []
+        post_means: list[float] = []
         for key in pre:
             before = _group_mean(pre[key], f"Pre-evaluation loss {key!r}")
             after = _group_mean(post[key], f"Post-evaluation loss {key!r}")
+            if len(pre[key]) != len(post[key]):
+                raise ValueError(f"Pre/post batch counts must match for {key!r}")
             if self._config.eval_keys is None or key in self._config.eval_keys:
                 drops.append(before - after)
-        reduction = _finite(sum(drops, 0.0), "Loss reduction")
+                pre_means.extend(batch.mean for batch in pre[key])
+                post_means.extend(batch.mean for batch in post[key])
+        if self._config.reduction == "batch_mean_pooled":
+            value = (
+                sum(pre_means) / len(pre_means) - sum(post_means) / len(post_means)
+                if pre_means
+                else 0.0
+            )
+        else:
+            value = sum(drops, 0.0)
+        reduction = _finite(value, "Loss reduction")
         auc = _finite(
             sum((left / 2 + right / 2 for left, right in pairwise(losses)), 0.0),
             "Training loss AUC",

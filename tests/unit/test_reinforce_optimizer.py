@@ -5,7 +5,7 @@ plugins path. EpiGen 473ee8cc8eca16db28e16a4a06f362bfda18dff6 uses batch_size=32
 beta=0.99, and a zero initial baseline; advantages precede the EMA update.
 Its unbounded buffer samples 16 whole batches. Here both buffer sizes are
 explicit required ID counts, avoiding an invented cap or a batch/ID conversion.
-Only the six documented fields are supported, including the two ablations.
+Commit 3 adds whole-batch replay while retaining the example replay default.
 """
 
 from __future__ import annotations
@@ -116,6 +116,8 @@ def test_schema_metadata_and_factory() -> None:
         "buffer_sample_size",
         "frozengen",
         "nobuffer",
+        "replay_unit",
+        "include_generated",
     }
     assert schema.model_config["extra"] == "forbid"
     assert schema.model_config["frozen"] is True
@@ -130,6 +132,8 @@ def test_schema_metadata_and_factory() -> None:
         "buffer_sample_size": 16,
         "frozengen": False,
         "nobuffer": False,
+        "replay_unit": "example",
+        "include_generated": False,
     }
     assert isinstance(cls(config), Optimizer)
     assert isinstance(cls.from_config(config), Optimizer)
@@ -233,7 +237,13 @@ def test_recipe_capability_validation(trainable: bool) -> None:
     if trainable:
         validated = validate_recipe(recipe, registry)
         assert validated.optimizer_params.model_dump() == (
-            PARAMS | {"frozengen": False, "nobuffer": False}
+            PARAMS
+            | {
+                "frozengen": False,
+                "nobuffer": False,
+                "replay_unit": "example",
+                "include_generated": False,
+            }
         )
     else:
         with pytest.raises(CapabilityMismatchError, match="trainable"):
@@ -286,9 +296,10 @@ def test_directive_metadata_records_exact_baseline_advantage_and_buffer_size() -
         assert directive.advantages == (advantage,) * len(ids)
         buffer_ids = (buffer_ids + list(ids))[-3:]
         assert optimizer.state_dict() == {
-            "version": 1,
+            "version": 2,
+            "replay_unit": "example",
             "baseline": updated,
-            "buffer_ids": buffer_ids,
+            "buffer": buffer_ids,
         }
 
 
@@ -390,7 +401,7 @@ def test_fifo_sampling_is_local_deterministic_and_does_not_mutate_state() -> Non
     _tell(optimizer, 0, 4.0, ("a", "b"))
     assert set(_replay_ids(optimizer.ask(LoopContext(1, 18)))) == {"a", "b"}
     _tell(optimizer, 1, 2.0, ("c", "d"))
-    assert optimizer.state_dict()["buffer_ids"] == ["b", "c", "d"]
+    assert optimizer.state_dict()["buffer"] == ["b", "c", "d"]
     before = deepcopy(optimizer.state_dict())
     rng_before = dumps_plain((random.getstate(), np.random.get_state()))
     for seed in range(10):
@@ -403,7 +414,7 @@ def test_fifo_sampling_is_local_deterministic_and_does_not_mutate_state() -> Non
     assert optimizer.state_dict() == before
     # A single batch larger than capacity still retains only the newest IDs.
     _tell(optimizer, 2, 1.0, ("e", "f", "g", "h"))
-    assert optimizer.state_dict()["buffer_ids"] == ["f", "g", "h"]
+    assert optimizer.state_dict()["buffer"] == ["f", "g", "h"]
     assert optimizer.ask(LoopContext(3, 17)).id != first.id
 
 
@@ -424,14 +435,14 @@ def test_buffer_disable_modes(overrides: dict[str, Any]) -> None:
         assert _replay_ids(spec) == ()
         assert optimizer.tell(spec, (f"id-{step}",), SignalResult(2.0)) is not None
     if overrides.get("buffer_size") == 0 or overrides.get("nobuffer"):
-        assert optimizer.state_dict()["buffer_ids"] == []
+        assert optimizer.state_dict()["buffer"] == []
 
 
 def test_frozengen_updates_control_state_but_returns_no_directive() -> None:
     optimizer = _optimizer(frozengen=True)
     assert _tell(optimizer, 0, 4.0, ("a", "b")) is None
     assert optimizer.state_dict()["baseline"] == 2.0
-    assert optimizer.state_dict()["buffer_ids"] == ["a", "b"]
+    assert optimizer.state_dict()["buffer"] == ["a", "b"]
     assert set(_replay_ids(optimizer.ask(LoopContext(1, 18)))) == {"a", "b"}
     assert _tell(optimizer, 1, 2.0, ("c",)) is None
     assert optimizer.state_dict()["baseline"] == 2.0
@@ -441,14 +452,19 @@ def test_state_is_json_only_detached_and_restores_exact_continuation() -> None:
     optimizer = _optimizer()
     _tell(optimizer, 0, 4.0, ("a", "b"))
     state = optimizer.state_dict()
-    assert state == {"version": 1, "baseline": 2.0, "buffer_ids": ["a", "b"]}
+    assert state == {
+        "version": 2,
+        "replay_unit": "example",
+        "baseline": 2.0,
+        "buffer": ["a", "b"],
+    }
     assert json.loads(json.dumps(state, allow_nan=False)) == state
     decoded = loads_plain(dumps_plain(state))
     assert decoded == state
     restored = _optimizer()
     restored.load_state_dict(decoded)
-    state["buffer_ids"].append("not-owned")
-    decoded["buffer_ids"].clear()
+    state["buffer"].append("not-owned")
+    decoded["buffer"].clear()
     assert restored.state_dict() == optimizer.state_dict()
     for step, reward in enumerate((2.0, -2.0, 6.0), start=1):
         ids = (f"{step}-a", f"{step}-b")
@@ -462,7 +478,7 @@ def test_state_is_json_only_detached_and_restores_exact_continuation() -> None:
 @pytest.mark.parametrize(
     "change",
     [
-        {"version": 2},
+        {"version": 1},
         {"version": True},
         {"version": 1.0},
         {"version": "1"},
@@ -472,13 +488,13 @@ def test_state_is_json_only_detached_and_restores_exact_continuation() -> None:
         {"baseline": float("nan")},
         {"baseline": float("inf")},
         {"baseline": -float("inf")},
-        {"buffer_ids": "abc"},
-        {"buffer_ids": ("a",)},
-        {"buffer_ids": [1]},
-        {"buffer_ids": [""]},
-        {"buffer_ids": [" "]},
-        {"buffer_ids": ["a", "b", "c", "d"]},
-        {"buffer_ids": [{"id": "a", "payload": {"text": "forbidden"}}]},
+        {"buffer": "abc"},
+        {"buffer": ("a",)},
+        {"buffer": [1]},
+        {"buffer": [""]},
+        {"buffer": [" "]},
+        {"buffer": ["a", "b", "c", "d"]},
+        {"buffer": [{"id": "a", "payload": {"text": "forbidden"}}]},
         {"unexpected": 1},
     ],
 )
@@ -493,11 +509,12 @@ def test_malformed_state_rejected_atomically(change: dict[str, Any]) -> None:
     assert optimizer.state_dict() == before
 
 
-@pytest.mark.parametrize("key", ["version", "baseline", "buffer_ids"])
+@pytest.mark.parametrize("key", ["version", "baseline", "buffer", "replay_unit"])
 def test_missing_state_fields_rejected(key: str) -> None:
     optimizer = _optimizer()
     before = optimizer.state_dict()
     invalid = deepcopy(before)
+    assert key in invalid, f"Optimizer state must declare {key}"
     del invalid[key]
     with pytest.raises(ValueError, match="(?i)(state|keys|missing)"):
         optimizer.load_state_dict(invalid)
@@ -784,7 +801,174 @@ def test_duplicate_snapshot_buffer_ids_rejected_atomically() -> None:
     try:
         with pytest.raises(ValueError, match="(?i)(duplicate|unique)"):
             optimizer.load_state_dict(
-                before | {"baseline": 99.0, "buffer_ids": ["duplicate", "duplicate"]}
+                before | {"baseline": 99.0, "buffer": ["duplicate", "duplicate"]}
             )
     finally:
         assert optimizer.state_dict() == before
+
+
+@pytest.mark.parametrize("capacity", [None, 0, 2])
+@pytest.mark.parametrize("nobuffer", [False, True])
+def test_batch_replay_fifo_capacity_and_seeded_sampling(
+    capacity: int | None,
+    nobuffer: bool,
+) -> None:
+    optimizer = _optimizer(
+        replay_unit="batch",
+        buffer_size=capacity,
+        buffer_sample_size=2,
+        include_generated=True,
+        nobuffer=nobuffer,
+    )
+    history = [("a", "b"), ("c",), ("d", "e", "f"), ("g", "h")]
+    retained: list[tuple[str, ...]] = []
+    request_type = importlib.import_module("litl.core.interfaces").EvalRequest
+    for step, batch in enumerate(history):
+        directive = _tell(optimizer, step, float(step + 1), batch)
+        retained.append(batch)
+        if nobuffer or capacity == 0:
+            retained = []
+        elif capacity is not None:
+            retained = retained[-capacity:]
+        assert directive is not None
+        assert directive.metadata["buffer_size"] == float(len(retained))
+        state = deepcopy(optimizer.state_dict())
+        assert state["version"] == 2
+        assert state["replay_unit"] == "batch"
+        global_rng = random.getstate()
+        for seed in (0, 17, 91):
+            spec = optimizer.ask(LoopContext(step + 1, seed))
+            sampled = tuple(random.Random(seed).sample(retained, min(2, len(retained))))
+            assert spec.evals == {
+                "buffer": request_type(batches=sampled, include_generated=True)
+            }
+            assert len(set(sampled)) == len(sampled)
+        assert random.getstate() == global_rng
+        assert optimizer.state_dict() == state
+        restored = _optimizer(
+            replay_unit="batch",
+            buffer_size=capacity,
+            buffer_sample_size=2,
+            include_generated=True,
+            nobuffer=nobuffer,
+        )
+        restored.load_state_dict(loads_plain(dumps_plain(state)))
+        assert restored.state_dict() == state
+        assert restored.ask(LoopContext(step + 1, 91)) == spec
+
+
+@pytest.mark.parametrize("unit", ["example", "batch"])
+def test_nobuffer_includes_current_batch_every_step(unit: str) -> None:
+    optimizer = _optimizer(
+        replay_unit=unit, nobuffer=True, include_generated=True, buffer_size=None
+    )
+    request_type = importlib.import_module("litl.core.interfaces").EvalRequest
+    for step in range(3):
+        spec = optimizer.ask(LoopContext(step, 17))
+        assert spec.evals == {
+            "buffer": request_type(batches=(), include_generated=True)
+        }
+        directive = optimizer.tell(spec, (f"a-{step}",), SignalResult(2.0))
+        assert directive is not None and directive.metadata["buffer_size"] == 0.0
+
+
+@pytest.mark.parametrize("ids", [("x", "x"), ("x", "a"), ("c", "x")])
+@pytest.mark.parametrize("frozen", [False, True])
+def test_batch_replay_duplicate_tell_is_atomic(
+    ids: tuple[str, ...], frozen: bool
+) -> None:
+    optimizer = _optimizer(replay_unit="batch", buffer_size=None, frozengen=frozen)
+    _tell(optimizer, 0, 4.0, ("a", "b"))
+    _tell(optimizer, 1, 2.0, ("c", "d"))
+    before = deepcopy(optimizer.state_dict())
+    with pytest.raises(ValueError, match="(?i)(duplicate|unique|already|replay)"):
+        _tell(optimizer, 2, 100.0, ids)
+    assert optimizer.state_dict() == before
+
+
+@pytest.mark.parametrize("corruption", ["within_batch", "across_batches", "unit"])
+def test_batch_replay_v2_rejects_corrupt_state_atomically(corruption: str) -> None:
+    optimizer = _optimizer(replay_unit="batch", buffer_size=None)
+    _tell(optimizer, 0, 4.0, ("a", "b"))
+    _tell(optimizer, 1, 2.0, ("c", "d"))
+    before = deepcopy(optimizer.state_dict())
+    assert before["version"] == 2 and before["replay_unit"] == "batch"
+    # Mutate IDs through the plain codec without prescribing a private buffer field.
+    encoded = dumps_plain(before)
+    if corruption == "unit":
+        invalid = deepcopy(before) | {"replay_unit": "example"}
+    else:
+        old = '"b"' if corruption == "within_batch" else '"c"'
+        assert old in encoded
+        invalid = loads_plain(encoded.replace(old, '"a"'))
+    invalid["baseline"] = 999.0
+    with pytest.raises(ValueError, match="(?i)(duplicate|unique|replay_unit|unit)"):
+        optimizer.load_state_dict(invalid)
+    assert optimizer.state_dict() == before
+
+
+@pytest.mark.parametrize("unit", ["example", "batch"])
+def test_replay_schema_unbounded_and_invalid_values(unit: str) -> None:
+    schema = importlib.import_module(
+        "litl.optimizers.reinforce"
+    ).ReinforceOptimizerConfig
+    values = PARAMS | {
+        "replay_unit": unit,
+        "buffer_size": None,
+        "include_generated": True,
+    }
+    assert schema.model_validate(values).model_dump() == values | {
+        "frozengen": False,
+        "nobuffer": False,
+    }
+    for key, value in (
+        ("buffer_size", -1),
+        ("buffer_size", True),
+        ("replay_unit", "token"),
+        ("include_generated", 1),
+    ):
+        with pytest.raises(ValidationError, match=key):
+            schema.model_validate(values | {key: value})
+
+
+def test_frozen_optimizer_metrics_hook_is_read_only_and_detached() -> None:
+    optimizer = _optimizer(frozengen=True)
+    assert _tell(optimizer, 0, 4.0, ("a", "b")) is None
+    metrics = getattr(optimizer, "last_metrics", None)
+    assert callable(metrics), (
+        "Optional last_metrics() hook must expose frozen telemetry"
+    )
+    before = deepcopy(optimizer.state_dict())
+    first = metrics()
+    assert first == {"baseline": 0.0, "advantage": 4.0, "buffer_size": 2.0}
+    assert all(type(v) is float and math.isfinite(v) for v in first.values())
+    first["baseline"] = 99.0
+    assert metrics()["baseline"] == 0.0
+    assert optimizer.state_dict() == before
+    assert _tell(optimizer, 1, 2.0, ("c", "d")) is None
+    assert metrics() == {"baseline": 2.0, "advantage": 0.0, "buffer_size": 3.0}
+
+
+@pytest.mark.parametrize("sample_size", [0, 1, 16])
+@pytest.mark.parametrize("include_generated", [False, True])
+def test_batch_replay_sample_size_counts_batches_and_preserves_inclusion_flag(
+    sample_size: int,
+    include_generated: bool,
+) -> None:
+    optimizer = _optimizer(
+        replay_unit="batch",
+        buffer_size=None,
+        buffer_sample_size=sample_size,
+        include_generated=include_generated,
+    )
+    request_type = importlib.import_module("litl.core.interfaces").EvalRequest
+    assert optimizer.ask(LoopContext(0, 17)).evals == {
+        "buffer": request_type(batches=(), include_generated=include_generated)
+    }
+    batches = [("a", "b"), ("c", "d", "e"), ("f",)]
+    for step, batch in enumerate(batches):
+        _tell(optimizer, step, 1.0, batch)
+    expected = tuple(random.Random(17).sample(batches, min(sample_size, len(batches))))
+    assert optimizer.ask(LoopContext(3, 17)).evals == {
+        "buffer": request_type(batches=expected, include_generated=include_generated)
+    }

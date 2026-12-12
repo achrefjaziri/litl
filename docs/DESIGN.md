@@ -26,7 +26,7 @@ A declarative YAML **Recipe** composes six primary slots (`Source`, `Learner`, `
 * **Protocol purity:** No class-level default attributes on `typing.Protocol` definitions so structurally matched third-party plugins never break. Optional flags (`is_deterministic`, `cache_version`) are read via `getattr(cls, ..., default)`.
 * **Explicit probe timing:** `ProbeArtifacts` carries `pre_eval_losses: dict[str, tuple[BatchLoss, ...]]`, `post_eval_losses: dict[str, tuple[BatchLoss, ...]]`, and `train_loss_curve: tuple[float, ...]` so loss-drop rewards (EpiGen) and scaling-law curves (EpiSelect) are first-class.
 * **Explicit learner verbs:** A single `Learner` exposes `evaluate`, `probe`, and `train_step`, plus plain control state and snapshots. There is no `Learner.mode` or HF mode subclass/configuration. `evaluate()` preserves weights, optimizer state, gradients, module modes, and RNGs; core `EvalResult` reports token-weighted batch loss, ordered per-example losses, and nullable forward FLOPs. `probe()` always restores weights, buffers, and control state in `finally`. `RollbackOptimizerInit.CARRY` rolls back the persistent optimizer too; `FRESH` uses a temporary AdamW over the same parameters without copying or touching persistent moments. `train_step()` persists updates without a full model/AdamW backup; both verbs share the HF update loop, restore gradients/module modes in `finally`, and run each hook only before the final inner update. `ProbeArtifacts.train_flops` and `eval_flops` report known model work separately; total `flops` remains unknown with arbitrary derivative hooks.
-* **Unbiased policy gradients:** `Example.provenance` records `SamplingParams(temperature, top_p, top_k)`. `HFSource.update_weights()` recomputes sequence log-probs under the exact recorded `temperature` and rejects truncated sampling (`top_p` below `1.0` or `top_k` above `0`) loudly.
+* **Unbiased policy gradients:** `Example.provenance` records `SamplingParams(temperature, top_p, top_k)`. The default `HFSource.update_weights()` recorded-policy objective recomputes sequence log-probs under the exact recorded `temperature` and rejects truncated sampling (`top_p` below `1.0` or `top_k` above `0`) loudly.
 * **Gradient-safe `HookSpec` isolation:** Custom research hooks (e.g., spectral geometry, Hutchinson traces) are declared as `HookSpec(name, version, config_hash, factory)` so cache keys hash `(name, version, config_hash)`. Hooks are strictly read-only, receive an isolated `torch.Generator` RNG stream, must use `torch.autograd.grad(..., create_graph=True)` (never `.backward()`), use `retain_graph=True` only when needed for subsequent derivative computation, explicitly detach results and free all hook-owned graph references and probe tensors before `probe()` exits (including exceptional exits), remove all handles in `finally`, restore pre-hook parameter bytes and clear stray gradients on hook failure (including `train_step()`, preserving earlier successful updates), and preserve parameter `.grad` tensors and post-step weights bit-identically on CPU (and within numerical tolerance on GPU).
 * **Unified trainer input:** `Trainer.train(target: DatasetRef | RLEnvironment, output_dir: Path)` supports both dataset-based pretraining/SFT and environment-based RL fine-tuning.
 * **Verified upstream defaults:** Before the implementation prompt for each of Steps 10 and 14, extract and paste exact defaults from a pinned `eysu35/EpiGen` checkout’s configs, including commit, config paths, keys, values, and resolved overrides. Never code hyperparameters from memory; explicitly resolve missing upstream settings before implementation.
@@ -39,13 +39,17 @@ A declarative YAML **Recipe** composes six primary slots (`Source`, `Learner`, `
 REINFORCE directive metadata records the pre-update EMA `baseline`, `advantage`,
 and post-append capped `buffer_size` as Python floats. The driver owns forwarding
 finite float metadata into `StepEvent.optimizer_metrics`; absent directives or
-metadata without float metrics produce `{}`. Non-float values pass through to
+metadata without float metrics produce `{}` unless the optimizer exposes the optional
+read-only `last_metrics()` hook for a skipped source update. Non-float values pass through to
 `WeightUpdate` unchanged; non-finite floats or float values with non-string keys
 raise `ValueError` before the source update. Epiplexity diagnostics include an
 independent `train_loss_curve` list for auditing unit-spaced trapezoidal AUC.
 Optional `eval_keys` selects matching named evaluation losses for reward; `None`
 retains the sum over all keys. Keys must be nonempty, unique, and nonblank, and
-pre/post key sets must still match. Missing selected keys contribute zero.
+pre/post key sets and per-key batch counts must still match. Missing selected keys
+raise ValueError; present empty groups contribute zero. `reduction="key_sum"`
+retains token-weighted group means; `batch_mean_pooled` averages individual batch
+means across selected keys, giving every batch equal weight.
 
 Persisted examples, control state, and hook results must round-trip through
 `dumps_plain`/`loads_plain`: convert Pydantic models to plain containers, avoid
@@ -216,10 +220,32 @@ updates. Total learner FLOPs sum both phases and remain unknown if either is
 unknown. Cache-hit accounting retains the existing logical-work convention.
 Cache record schema is v2; unchanged example-store indices remain v1.
 
-Epiplexity is independent of the learner plan. Its existing key-sum reduction
-uses each group's token-weighted mean, summing pre/post drops across selected
-keys. A present empty group contributes zero. Batch-mean pooling, batch replay,
-source objective profiles, and learner sequence views remain deferred.
+Epiplexity is independent of the learner plan. Commit 3 adds batch-mean pooling
+alongside the default key-sum reduction. REINFORCE defaults to example replay;
+`replay_unit="batch"` preserves whole batches and measures capacity/sample size in
+batches. `buffer_size=None` is unbounded, and `include_generated=True` requests the
+current batch even with `nobuffer=True`. State v2 records `replay_unit`, `baseline`,
+and FIFO `buffer`; restore validates shape, capacity, and global ID uniqueness
+before mutation. `last_metrics()` returns detached old-baseline telemetry even
+when frozen generation produces no directive.
+
+`WeightUpdate.seed` is optional and accepts only plain integers. LoopDriver derives
+an independent 64-bit source-update seed from the recipe seed and step, distinct
+from generation and learner streams. HFSource retains `recorded_policy` by default;
+`epigen_upstream` slices away prompt context and the prompt-to-first-completion
+transition, uses train-mode dropout inside isolated seeded RNG, and normalizes
+advantage-weighted log probabilities by the total completion next-token targets.
+It restores module modes individually on every exit. `stop_on_eos=False` retains
+exactly `max_new_tokens` completion tokens, including interior EOS tokens.
+
+Both HF roles accept `revision` and `gradient_checkpointing`; resolved defaults
+participate in recipe/cache identity. A shared, backend-lazy helper fingerprints
+tokenizer vocabulary, special tokens, and available backend tokenization rules,
+independently of filesystem location. Sources persist `tokenizer_id`; learners
+reject a supplied mismatched identity while accepting legacy examples without it.
+`sequence_view="full"` remains the learner default; `completion_only` requires a
+valid `prompt_len` and slices before context/target validation and forwarding.
+These are Commit 3 implementation contracts; verification is tracked in PROGRESS.
 
 
 ### Explicit Non-Goals (Deferred to v1.1 / v2)

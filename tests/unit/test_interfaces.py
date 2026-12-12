@@ -870,3 +870,25 @@ def test_grouped_loss_annotations_and_flat_step_v2_accounting() -> None:
         hints["measure_learner_flops"] == hints["update_learner_flops"] == float | None
     )
     assert hints["persistent_learner_steps"] is int
+
+
+@pytest.mark.parametrize("seed", [None, 0, 17, 2**64 - 1])
+def test_weight_update_optional_plain_integer_seed(seed: int | None) -> None:
+    record = _interfaces().WeightUpdate
+    assert get_type_hints(record).get("seed") == int | None
+    assert record(examples=(), advantages=()).seed is None
+    update = record(examples=(), advantages=(), seed=seed)
+    assert update.seed == seed
+    assert update.seed is None or type(update.seed) is int
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        update.seed = 9
+
+
+@pytest.mark.parametrize(
+    "seed", [True, False, 1.5, "17", type("SeedInt", (int,), {})(17)]
+)
+def test_weight_update_rejects_non_plain_integer_seed(seed: Any) -> None:
+    record = _interfaces().WeightUpdate
+    assert "seed" in get_type_hints(record), "WeightUpdate must declare seed"
+    with pytest.raises(ValueError, match="seed"):
+        record(examples=(), advantages=(), seed=seed)

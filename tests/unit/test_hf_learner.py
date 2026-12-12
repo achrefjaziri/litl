@@ -476,6 +476,9 @@ def test_schema_and_explicit_class_metadata(hf_module: ModuleType) -> None:
         "weight_decay",
         "max_grad_norm",
         "eval_micro_batch",
+        "sequence_view",
+        "revision",
+        "gradient_checkpointing",
     }
     assert "mode" not in get_type_hints(schema)
     hints = get_type_hints(cls)
@@ -1965,3 +1968,246 @@ def test_fresh_and_carry_have_different_post_losses_after_persistent_moments(
         )
         > 1e-6
     )
+
+
+def test_sequence_profile_schema_defaults_without_backends(
+    hf_module: ModuleType,
+) -> None:
+    schema = hf_module.HFLearnerConfig
+    values = schema.model_validate({"model": "offline/local"}).model_dump()
+    assert {
+        key: values.get(key)
+        for key in ("sequence_view", "revision", "gradient_checkpointing")
+    } == {"sequence_view": "full", "revision": None, "gradient_checkpointing": False}
+    configured = schema.model_validate(
+        {
+            "model": "offline/local",
+            "sequence_view": "completion_only",
+            "revision": "pinned-revision",
+            "gradient_checkpointing": True,
+        }
+    )
+    assert configured.sequence_view == "completion_only"
+    assert configured.revision == "pinned-revision"
+    assert configured.gradient_checkpointing is True
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("sequence_view", "targets_only"),
+        ("sequence_view", None),
+        ("revision", 123),
+    ],
+)
+def test_sequence_profile_schema_rejects_invalid_values(
+    hf_module: ModuleType,
+    field: str,
+    value: Any,
+) -> None:
+    schema = hf_module.HFLearnerConfig
+    schema.model_validate(
+        {
+            "model": "offline/local",
+            "sequence_view": "completion_only",
+            "revision": "revision-a",
+        }
+    )
+    with pytest.raises(ValidationError, match=field):
+        schema.model_validate({"model": "offline/local", field: value})
+
+
+def _completion_batch() -> tuple[Example, ...]:
+    return tuple(
+        Example(
+            f"completion-{i}",
+            {"token_ids": tokens, "prompt_len": 3},
+            Provenance("fixture", 17),
+        )
+        for i, tokens in enumerate(
+            ([100, 101, 102, 3, 4, 5, 6], [103, 104, 105, 7, 8, 9, 10, 11, 12])
+        )
+    )
+
+
+def _sequence_call(
+    harness: LearnerHarness, verb: str, batch: tuple[Example, ...]
+) -> Any:
+    if verb == "evaluate":
+        return harness.learner.evaluate(batch)
+    return getattr(harness.learner, verb)(
+        batch,
+        eval_batches={"batch": (batch,)},
+        request=ArtifactRequest(
+            pre_eval_losses=True, post_eval_losses=True, train_loss_curve=True
+        ),
+        steps=1,
+        seed=91,
+    )
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("verb", ["evaluate", "probe", "train_step"])
+def test_completion_only_excludes_prompt_context_and_targets(
+    learner_factory: Callable[..., LearnerHarness],
+    monkeypatch: pytest.MonkeyPatch,
+    verb: str,
+) -> None:
+    harness = learner_factory(sequence_view="completion_only")
+    batch = _completion_batch()
+    completion = tuple(
+        replace(
+            example,
+            payload={
+                "token_ids": example.payload["token_ids"][
+                    example.payload["prompt_len"] :
+                ]
+            },
+        )
+        for example in batch
+    )
+    expected_loss, expected_rows = _manual_loss(harness.model, completion)
+    full_loss, _ = _manual_loss(harness.model, batch)
+    assert abs(expected_loss - full_loss) > 1e-4, "Fixture must expose prompt leakage"
+    forwarded: list[list[list[int]]] = []
+    original = harness.model.forward
+
+    def forward(*args: Any, **kwargs: Any) -> Any:
+        forwarded.append(kwargs["input_ids"].detach().tolist())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(harness.model, "forward", forward)
+    original_batch = deepcopy(batch)
+    result = _sequence_call(harness, verb, batch)
+    if verb == "evaluate":
+        assert result.loss == pytest.approx(expected_loss, abs=1e-6, rel=0)
+        assert result.per_example_losses == pytest.approx(
+            expected_rows, abs=1e-6, rel=0
+        )
+    else:
+        assert result.pre_eval_losses["batch"][0].mean == pytest.approx(
+            expected_loss, abs=1e-6, rel=0
+        )
+        assert result.pre_eval_losses["batch"][0].n_tokens == 8
+        assert result.train_loss_curve == pytest.approx(
+            (expected_loss,), abs=1e-6, rel=0
+        )
+    assert forwarded
+    for rows in forwarded:
+        assert all(token < 100 for row in rows for token in row)
+        assert [row[0] for row in rows] == [3, 7]
+    assert batch == original_batch
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("verb", ["evaluate", "probe", "train_step"])
+@pytest.mark.parametrize("prompt_len", ["missing", None, True, 1.5, "3", -1, 6, 7, 8])
+def test_completion_only_rejects_missing_invalid_or_too_short_boundary_atomically(
+    learner_factory: Callable[..., LearnerHarness],
+    verb: str,
+    prompt_len: Any,
+) -> None:
+    harness = learner_factory(sequence_view="completion_only")
+    example = _completion_batch()[0]
+    payload = dict(example.payload)
+    if prompt_len == "missing":
+        del payload["prompt_len"]
+    else:
+        payload["prompt_len"] = prompt_len
+    before = harness.state()
+    with pytest.raises(ValueError, match="(?i)(prompt_len|completion|two|2)"):
+        _sequence_call(harness, verb, (replace(example, payload=payload),))
+    assert harness.state() == before
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("verb", ["evaluate", "probe", "train_step"])
+@pytest.mark.parametrize("identity", ["absent", "matching", "mismatched"])
+def test_tokenizer_identity_guard_all_learner_verbs(
+    learner_factory: Callable[..., LearnerHarness],
+    tiny_gpt2: Path,
+    verb: str,
+    identity: str,
+) -> None:
+    harness = learner_factory()
+    batch = _batch()
+    if identity != "absent":
+        tokenizer = _backend("transformers").AutoTokenizer.from_pretrained(tiny_gpt2)
+        tokenizer_id = (
+            importlib.import_module("litl.sources.hf")._tokenizer_fingerprint(tokenizer)
+            if identity == "matching"
+            else "other/tokenizer"
+        )
+        batch = tuple(
+            replace(example, payload=example.payload | {"tokenizer_id": tokenizer_id})
+            for example in batch
+        )
+    before = harness.state()
+    if identity == "mismatched":
+        with pytest.raises(ValueError, match="(?i)tokenizer"):
+            _sequence_call(harness, verb, batch)
+        assert harness.state() == before
+    else:
+        result = _sequence_call(harness, verb, batch)
+        loss = result.loss if verb == "evaluate" else result.train_loss_curve[0]
+        assert math.isfinite(loss)
+
+
+@pytest.mark.torch
+def test_learner_gradient_checkpointing_evaluate_fresh_probe_and_train(
+    learner_factory: Callable[..., LearnerHarness],
+) -> None:
+    harness = learner_factory(gradient_checkpointing=True)
+    assert harness.model.is_gradient_checkpointing
+    batch = _batch()
+    initial = harness.state()
+    assert math.isfinite(harness.learner.evaluate(batch).loss)
+    assert harness.state() == initial
+    fresh = importlib.import_module("litl.core.interfaces").RollbackOptimizerInit.FRESH
+    request = ArtifactRequest(
+        pre_eval_losses=True, post_eval_losses=True, train_loss_curve=True
+    )
+    probed = harness.learner.probe(
+        batch,
+        eval_batches={"batch": (batch,)},
+        request=request,
+        steps=2,
+        seed=91,
+        optimizer_init=fresh,
+    )
+    assert len(probed.train_loss_curve) == 2
+    assert all(math.isfinite(value) for value in probed.train_loss_curve)
+    assert harness.state() == initial
+    trained = harness.learner.train_step(
+        batch, eval_batches={"batch": (batch,)}, request=request, steps=2, seed=91
+    )
+    assert trained == probed
+    assert harness.state() != initial
+    assert harness.model.is_gradient_checkpointing
+
+
+@pytest.mark.torch
+def test_learner_revision_forwarded_to_model_and_tokenizer(
+    learner_factory: Callable[..., LearnerHarness],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transformers = _backend("transformers")
+    calls: dict[str, list[Any]] = {"model": [], "tokenizer": []}
+    for name, cls in (
+        ("model", transformers.AutoModelForCausalLM),
+        ("tokenizer", transformers.AutoTokenizer),
+    ):
+        original = cls.from_pretrained
+
+        def load(
+            *args: Any, _name: str = name, _original: Any = original, **kwargs: Any
+        ) -> Any:
+            calls[_name].append(kwargs.get("revision"))
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(cls, "from_pretrained", load)
+    learner_factory(revision="pinned-local-revision")
+    assert calls == {
+        "model": ["pinned-local-revision"],
+        "tokenizer": ["pinned-local-revision"],
+    }

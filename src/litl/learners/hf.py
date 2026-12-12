@@ -47,6 +47,7 @@ from litl.core.interfaces import (
     ProbeArtifacts,
     RollbackOptimizerInit,
 )
+from litl.sources.hf import _tokenizer_fingerprint
 
 if TYPE_CHECKING:
     # Optional Torch types are absent in core-only installs. The unused-ignore
@@ -128,6 +129,9 @@ class HFLearnerConfig(BaseModel):
     weight_decay: float = Field(default=0.0, ge=0)
     max_grad_norm: float = Field(default=1.0, gt=0)
     eval_micro_batch: int | None = Field(default=32, gt=0, strict=True)
+    sequence_view: Literal["full", "completion_only"] = "full"
+    revision: str | None = None
+    gradient_checkpointing: bool = Field(default=False, strict=True)
 
     @field_validator("dtype", mode="before")
     @classmethod
@@ -197,12 +201,13 @@ class HFLearner:
             raise ValueError("CUDA was requested but is unavailable; use device='cpu'")
         with self._isolated_rng():
             # Type Transformers' unannotated factory at its call boundary.
-            load_tokenizer = cast(Callable[[str], Any], AutoTokenizer.from_pretrained)
+            load_tokenizer = cast(Callable[..., Any], AutoTokenizer.from_pretrained)
+            revision = {} if config.revision is None else {"revision": config.revision}
             try:
-                self._tokenizer: Any = load_tokenizer(config.model)
+                self._tokenizer: Any = load_tokenizer(config.model, **revision)
                 # Keep Transformers' untyped output boundary private to this adapter.
                 self._model: Any = AutoModelForCausalLM.from_pretrained(
-                    config.model, dtype=getattr(torch, config.dtype)
+                    config.model, dtype=getattr(torch, config.dtype), **revision
                 )
             except (OSError, ValueError, SafetensorError) as exc:
                 raise RecipeValidationError(
@@ -210,6 +215,10 @@ class HFLearner:
                     f"tokenizer/config/weights or Hugging Face ID and access: {exc}"
                 ) from exc
             cast(torch.nn.Module, self._model).to(self._device)
+        self._tokenizer_id = _tokenizer_fingerprint(self._tokenizer)
+        if config.gradient_checkpointing:
+            # Transformers exposes this method without a typed signature.
+            cast(Callable[[], None], self._model.gradient_checkpointing_enable)()
         self._pad_id: int | None = self._tokenizer.pad_token_id
         eos = self._model.config.eos_token_id
         self._eos_ids: tuple[int, ...] = (
@@ -293,6 +302,14 @@ class HFLearner:
             raise ValueError("HFLearner requires a nonempty example batch")
         rows: list[list[int]] = []
         for example in examples:
+            if (
+                "tokenizer_id" in example.payload
+                and example.payload["tokenizer_id"] != self._tokenizer_id
+            ):
+                raise ValueError(
+                    f"Example {example.id!r} tokenizer_id does not match "
+                    "learner tokenizer"
+                )
             if "token_ids" in example.payload:
                 tokens = example.payload["token_ids"]
             else:
@@ -309,6 +326,16 @@ class HFLearner:
                     "token_ids must be a list of integers inside the model vocabulary"
                 )
             tokens = list(tokens)
+            if self._config.sequence_view == "completion_only":
+                prompt_len = example.payload.get("prompt_len")
+                if (
+                    type(prompt_len) is not int
+                    or not 0 <= prompt_len <= len(tokens) - 2
+                ):
+                    raise ValueError(
+                        "prompt_len must leave at least two completion tokens"
+                    )
+                tokens = tokens[prompt_len:]
             while tokens and not self._valid_token(tokens[-1]):
                 tokens.pop()
             if self._context_limit is not None and len(tokens) > self._context_limit:
@@ -318,7 +345,8 @@ class HFLearner:
                 for a, b in zip(tokens[:-1], tokens[1:], strict=True)
             ):
                 raise ValueError(
-                    "Each example requires at least one valid next-token target"
+                    "Each example requires at least two valid tokens "
+                    "for a completion/next-token target"
                 )
             rows.append(tokens)
         return tuple(rows)

@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from litl.core.interfaces import ArtifactRequest, LoopContext, ProbeArtifacts
+from litl.core.interfaces import ArtifactRequest, BatchLoss, LoopContext, ProbeArtifacts
 from litl.signals.epiplexity import EpiplexitySignal, EpiplexitySignalConfig
 from litl.testing import SignalContractTests
 
@@ -121,18 +121,24 @@ def test_buffer_scope_ignores_validation_loss_changes() -> None:
         assert result.components == {"loss_reduction": 2.0, "train_loss_auc": 4.5}
 
 
-@pytest.mark.parametrize("pre,post", [({}, {}), ({"val": 3.0}, {"val": 1.0})])
-def test_missing_buffer_scope_has_zero_reward_at_step_zero(
+@pytest.mark.parametrize(
+    "pre,post",
+    [
+        ({}, {}),
+        ({"val": 3.0}, {"val": 1.0}),
+        ({"buffr": 3.0}, {"buffr": 1.0}),
+        ({"buffer": 3.0}, {}),
+        ({}, {"buffer": 1.0}),
+    ],
+)
+def test_absent_selected_buffer_key_fails_loudly(
     pre: dict[str, float], post: dict[str, float]
 ) -> None:
     signal = EpiplexitySignal.from_config(
         EpiplexitySignalConfig.model_validate({"eval_keys": ("buffer",)})
     )
-    result = signal.compute(
-        _artifacts(pre_eval_losses=pre, post_eval_losses=post), CONTEXT
-    )
-    assert result.value == 0.0
-    assert result.components == {"loss_reduction": 0.0, "train_loss_auc": 4.5}
+    with pytest.raises(ValueError, match="buffer|keys"):
+        signal.compute(_artifacts(pre_eval_losses=pre, post_eval_losses=post), CONTEXT)
 
 
 @pytest.mark.parametrize(
@@ -163,9 +169,9 @@ def test_schema_and_artifact_request() -> None:
     assert signal.artifact_request() == ArtifactRequest(
         pre_eval_losses=True, post_eval_losses=True, train_loss_curve=True
     )
-    assert set(EpiplexitySignalConfig.model_fields) == {"eval_keys"}
+    assert set(EpiplexitySignalConfig.model_fields) == {"eval_keys", "reduction"}
     config = EpiplexitySignalConfig.model_validate({})
-    assert config.model_dump() == {"eval_keys": None}
+    assert config.model_dump() == {"eval_keys": None, "reduction": "key_sum"}
     with pytest.raises(ValidationError, match="extra_forbidden"):
         EpiplexitySignalConfig.model_validate({"reward_scale": 1.0})
     with pytest.raises(ValidationError, match="frozen_instance"):
@@ -318,3 +324,97 @@ def test_present_empty_group_contributes_known_zero(
         EpiplexitySignalConfig(eval_keys=keys)
     ).compute(artifacts, CONTEXT)
     assert result.value == result.components["loss_reduction"] == 0.0
+
+
+@pytest.mark.parametrize("reduction", ["key_sum", "batch_mean_pooled"])
+def test_reduction_schema_accepts_only_named_modes(reduction: str) -> None:
+    config = EpiplexitySignalConfig.model_validate({"reduction": reduction})
+    assert config.model_dump()["reduction"] == reduction
+    for invalid in ("mean", "", None, True, 1):
+        with pytest.raises(ValidationError, match="reduction"):
+            EpiplexitySignalConfig.model_validate({"reduction": invalid})
+
+
+@pytest.mark.parametrize("replay_count", [0, 1, 3])
+def test_pooled_reward_gives_each_replay_and_current_batch_one_vote(
+    replay_count: int,
+) -> None:
+    # Deliberately unequal token counts distinguish batch means from token means.
+    pre = tuple(BatchLoss(8.0 * (i + 1), i + 1) for i in range(replay_count))
+    post = tuple(BatchLoss(2.0 * (i + 1), i + 1) for i in range(replay_count))
+    pre += (BatchLoss(200.0, 100),)
+    post += (BatchLoss(300.0, 100),)
+    signal = EpiplexitySignal.from_config(
+        EpiplexitySignalConfig.model_validate(
+            {"reduction": "batch_mean_pooled", "eval_keys": ("buffer",)}
+        )
+    )
+    artifacts = _artifacts(
+        pre_eval_losses={"buffer": pre}, post_eval_losses={"buffer": post}
+    )
+    original = deepcopy(artifacts)
+    result = signal.compute(artifacts, LoopContext(replay_count, 42))
+    expected = (6.0 * replay_count - 1.0) / (replay_count + 1)
+    assert result.value == pytest.approx(expected)
+    assert result.components["loss_reduction"] == result.value
+    assert artifacts == original
+
+
+@pytest.mark.parametrize(
+    "keys,expected", [(None, 4.0), (("buffer",), 3.0), (("buffer", "other"), 4.0)]
+)
+def test_pooled_reward_pools_across_keys_not_means_of_key_means(
+    keys: tuple[str, ...] | None,
+    expected: float,
+) -> None:
+    signal = EpiplexitySignal.from_config(
+        EpiplexitySignalConfig.model_validate(
+            {"reduction": "batch_mean_pooled", "eval_keys": keys}
+        )
+    )
+    artifacts = _artifacts(
+        pre_eval_losses={
+            "buffer": (BatchLoss(20.0, 2), BatchLoss(20.0, 10)),
+            "other": (BatchLoss(9.0, 1),),
+        },
+        post_eval_losses={
+            "buffer": (BatchLoss(8.0, 2), BatchLoss(20.0, 10)),
+            "other": (BatchLoss(3.0, 1),),
+        },
+    )
+    assert signal.compute(artifacts, CONTEXT).value == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("keys", [None, ("buffer",)])
+def test_pooled_reward_zero_total_batches(keys: tuple[str, ...] | None) -> None:
+    signal = EpiplexitySignal.from_config(
+        EpiplexitySignalConfig.model_validate(
+            {"reduction": "batch_mean_pooled", "eval_keys": keys}
+        )
+    )
+    artifacts = _artifacts(
+        pre_eval_losses={"buffer": ()}, post_eval_losses={"buffer": ()}
+    )
+    assert signal.compute(artifacts, CONTEXT).value == 0.0
+    if keys is None:
+        assert (
+            signal.compute(
+                _artifacts(pre_eval_losses={}, post_eval_losses={}), CONTEXT
+            ).value
+            == 0.0
+        )
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_pooled_reward_rejects_per_key_count_mismatch_even_if_totals_match(
+    swap: bool,
+) -> None:
+    signal = EpiplexitySignal.from_config(
+        EpiplexitySignalConfig.model_validate({"reduction": "batch_mean_pooled"})
+    )
+    pre = {"buffer": (BatchLoss(2.0, 1),), "other": ()}
+    post = {"buffer": (), "other": (BatchLoss(1.0, 1),)}
+    if swap:
+        pre, post = post, pre
+    with pytest.raises(ValueError, match="(?i)(batch|count|length)"):
+        signal.compute(_artifacts(pre_eval_losses=pre, post_eval_losses=post), CONTEXT)

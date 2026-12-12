@@ -44,6 +44,26 @@ if TYPE_CHECKING:
 __all__ = ["HFSource", "HFSourceConfig"]
 
 
+def _tokenizer_fingerprint(tokenizer: Any) -> str:
+    """Hash token semantics at the untyped HF boundary, without model/path identity.
+
+    Shared by both HF slots. Fast tokenizer rules include merges, normalization,
+    and added-token properties; vocabulary and special-token roles cover slow
+    tokenizers too. This helper imports no optional backend.
+    """
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    identity = {
+        "class": type(tokenizer).__name__,
+        "vocab": tokenizer.get_vocab(),
+        "special_tokens": tokenizer.special_tokens_map,
+        "backend": None if backend is None else json.loads(backend.to_str()),
+    }
+    encoded = json.dumps(
+        identity, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 def _validate_sampling(params: SamplingParams) -> SamplingParams:
     if not isinstance(params, SamplingParams):
         raise ValueError("Every example requires recorded SamplingParams provenance")
@@ -76,6 +96,10 @@ class HFSourceConfig(BaseModel):
     max_grad_norm: float = Field(default=1.0, gt=0)
     max_new_tokens: int = Field(default=32, gt=0, strict=True)
     sampling_params: SamplingParams = Field(default_factory=SamplingParams)
+    objective: Literal["recorded_policy", "epigen_upstream"] = "recorded_policy"
+    stop_on_eos: bool = Field(default=True, strict=True)
+    revision: str | None = None
+    gradient_checkpointing: bool = Field(default=False, strict=True)
 
     @field_validator("dtype", mode="before")
     @classmethod
@@ -151,11 +175,12 @@ class HFSource:
         # Transformers is an untyped third-party boundary. All public records
         # below are independently validated plain/Pydantic values.
         # Type the unannotated third-party factory at its call boundary.
-        load_tokenizer = cast(Callable[[str], Any], AutoTokenizer.from_pretrained)
+        load_tokenizer = cast(Callable[..., Any], AutoTokenizer.from_pretrained)
+        revision = {} if config.revision is None else {"revision": config.revision}
         try:
-            self._tokenizer: Any = load_tokenizer(config.model)
+            self._tokenizer: Any = load_tokenizer(config.model, **revision)
             self._model: Any = AutoModelForCausalLM.from_pretrained(
-                config.model, dtype=getattr(torch, config.dtype)
+                config.model, dtype=getattr(torch, config.dtype), **revision
             )
         except (OSError, ValueError, SafetensorError) as exc:
             raise RecipeValidationError(
@@ -164,6 +189,10 @@ class HFSource:
             ) from exc
         # Use the correctly typed nn.Module interface for Transformers' .to wrapper.
         cast(torch.nn.Module, self._model).to(self._device)
+        self._tokenizer_id = _tokenizer_fingerprint(self._tokenizer)
+        if config.gradient_checkpointing:
+            # Transformers exposes this method without a typed signature.
+            cast(Callable[[], None], self._model.gradient_checkpointing_enable)()
         self._pad_id: int | None = self._tokenizer.pad_token_id
         eos = self._model.config.eos_token_id
         self._eos_ids: tuple[int, ...] = (
@@ -265,7 +294,11 @@ class HFSource:
             max_new_tokens=self._config.max_new_tokens,
             num_return_sequences=spec.n,
             pad_token_id=self._pad_id,
-            eos_token_id=list(self._eos_ids) if self._eos_ids else None,
+            eos_token_id=(
+                list(self._eos_ids)
+                if self._config.stop_on_eos and self._eos_ids
+                else None
+            ),
             bos_token_id=self._tokenizer.bos_token_id,
             use_cache=True,
         )
@@ -290,6 +323,8 @@ class HFSource:
                     input_ids=inputs,
                     attention_mask=torch.ones_like(inputs),
                     generation_config=generation,
+                    # Override after Transformers fills defaults from the model.
+                    eos_token_id=generation.eos_token_id,
                 )
                 sequences: list[list[int]] = output.cpu().tolist()
         finally:
@@ -299,7 +334,7 @@ class HFSource:
         generated_tokens = 0
         for index, tokens in enumerate(sequences):
             for position in range(prompt_len, len(tokens)):
-                if tokens[position] in self._eos_ids:
+                if self._config.stop_on_eos and tokens[position] in self._eos_ids:
                     tokens = tokens[: position + 1]
                     break
             generated_tokens += len(tokens) - prompt_len
@@ -313,6 +348,7 @@ class HFSource:
                         ),
                         "token_ids": tokens,
                         "prompt_len": prompt_len,
+                        "tokenizer_id": self._tokenizer_id,
                     },
                     provenance=Provenance("hf", seed, sampling),
                 )
@@ -347,9 +383,14 @@ class HFSource:
         if type(prompt_len) is not int or not 1 <= prompt_len < len(tokens):
             raise ValueError("prompt_len must leave a nonempty prompt and completion")
         tokens = list(tokens)
-        if self._pad_id in self._eos_ids:
+        if self._config.objective == "epigen_upstream":
+            if len(tokens) - prompt_len < 2:
+                raise ValueError(
+                    "Upstream updates require at least two completion tokens"
+                )
+        elif self._pad_id in self._eos_ids:
             for position in range(prompt_len, len(tokens)):
-                if tokens[position] in self._eos_ids:
+                if self._config.stop_on_eos and tokens[position] in self._eos_ids:
                     if any(token != self._pad_id for token in tokens[position + 1 :]):
                         raise ValueError(
                             "Only padding may follow a completion EOS token"
@@ -361,7 +402,9 @@ class HFSource:
                 tokens.pop()
         if self._context_limit is not None and len(tokens) > self._context_limit:
             raise ValueError("token_ids exceed the model context length")
-        if not any(self._is_target(token) for token in tokens[prompt_len:]):
+        if self._config.objective == "recorded_policy" and not any(
+            self._is_target(token) for token in tokens[prompt_len:]
+        ):
             raise ValueError(
                 "An update requires at least one nonpadding completion token"
             )
@@ -376,30 +419,40 @@ class HFSource:
         prompt_len: int,
         sampling: SamplingParams,
         advantage: float,
-        batch_size: int,
+        normalizer: int,
     ) -> tuple[float, float, int]:
         import torch
 
-        ids = torch.tensor([tokens], dtype=torch.long, device=self._device)
+        upstream = self._config.objective == "epigen_upstream"
+        sequence = tokens[prompt_len:] if upstream else tokens
+        ids = torch.tensor([sequence], dtype=torch.long, device=self._device)
         attention = torch.tensor(
-            [[self._is_target(token) for token in tokens]],
+            [[True if upstream else self._is_target(token) for token in sequence]],
             device=self._device,
         )
-        logits = log_probs = selected = loss = None
+        logits = log_probs = selected = loss = prediction = mask = None
         try:
             logits = self._model(
-                input_ids=ids, attention_mask=attention.long(), use_cache=False
+                input_ids=ids[:, :-1] if upstream else ids,
+                attention_mask=attention[:, :-1].long()
+                if upstream
+                else attention.long(),
+                use_cache=False,
             ).logits
-            # Transformers samples from float32 logits even for low-precision
-            # models. Recompute the same distribution before gathering targets.
+            # The upstream objective uses raw logits; recorded_policy rescales
+            # by the sampling temperature and sums completions per example.
+            prediction = logits[0] if upstream else logits[0, :-1]
             log_probs = torch.log_softmax(
-                logits[0, :-1].float() / sampling.temperature, dim=-1
+                prediction.float() / (1.0 if upstream else sampling.temperature), dim=-1
             )
             selected = log_probs.gather(-1, ids[0, 1:, None]).squeeze(-1)
-            mask = torch.arange(1, len(tokens), device=self._device) >= prompt_len
-            mask = mask & attention[0, 1:]
+            mask = attention[0, 1:]
+            if not upstream:
+                mask = mask & (
+                    torch.arange(1, len(tokens), device=self._device) >= prompt_len
+                )
             selected = selected[mask]
-            loss = -advantage * selected.sum() / batch_size
+            loss = -advantage * selected.sum() / normalizer
             if not bool(torch.isfinite(loss)):
                 raise ValueError(
                     "Non-finite HFSource policy loss; check logits and advantages"
@@ -414,7 +467,7 @@ class HFSource:
         finally:
             # Release graph references even if forward/backward raises. Gradients
             # themselves are cleared by update_weights' outer finally block.
-            del logits, log_probs, selected, loss, ids, attention
+            del logits, log_probs, selected, loss, prediction, mask, ids, attention
 
     def update_weights(self, update: WeightUpdate) -> UpdateResult:
         """Apply one clipped AdamW REINFORCE step on stored completion tokens.
@@ -445,42 +498,67 @@ class HFSource:
             raise ValueError("Weight update advantages must be finite real numbers")
         # Validate the entire batch before allocating gradients or changing weights.
         validated = [self._validate_example(example) for example in update.examples]
-        training = self._model.training
+        upstream = self._config.objective == "epigen_upstream"
+        normalizer = (
+            sum(len(tokens) - prompt_len - 1 for tokens, prompt_len, _ in validated)
+            if upstream
+            else len(validated)
+        )
+        if update.seed is not None and not 0 <= update.seed < 2**64:
+            raise ValueError("WeightUpdate seed must be in [0, 2**64)")
+        modes = tuple((module, module.training) for module in self._model.modules())
+        devices = (
+            [
+                self._device.index
+                if self._device.index is not None
+                else torch.cuda.current_device()
+            ]
+            if self._device.type == "cuda"
+            else []
+        )
         loss_sum, logprob_sum, token_count = 0.0, 0.0, 0
         try:
-            # eval disables dropout, matching the exact generation distribution;
-            # autograd remains enabled for optimization.
-            self._model.eval()
-            self._optimizer.zero_grad(set_to_none=True)
-            for (tokens, prompt_len, sampling), advantage in zip(
-                validated, update.advantages, strict=True
-            ):
-                loss, logprob, count = self._accumulate_gradient(
-                    tokens, prompt_len, sampling, advantage, len(validated)
+            with torch.random.fork_rng(devices=devices):
+                if upstream and update.seed is not None:
+                    torch.default_generator.manual_seed(update.seed)
+                    for device in devices:
+                        torch.cuda.default_generators[device].manual_seed(update.seed)
+                self._model.train(upstream)
+                self._optimizer.zero_grad(set_to_none=True)
+                for (tokens, prompt_len, sampling), advantage in zip(
+                    validated, update.advantages, strict=True
+                ):
+                    loss, logprob, count = self._accumulate_gradient(
+                        tokens, prompt_len, sampling, advantage, normalizer
+                    )
+                    loss_sum += loss
+                    logprob_sum += logprob
+                    token_count += count
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    self._model.parameters(),
+                    self._config.max_grad_norm,
+                    error_if_nonfinite=True,
+                    foreach=False,
                 )
-                loss_sum += loss
-                logprob_sum += logprob
-                token_count += count
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                self._model.parameters(),
-                self._config.max_grad_norm,
-                error_if_nonfinite=True,
-                foreach=False,
-            )
-            self._optimizer.step()
-            if any(not bool(torch.isfinite(p).all()) for p in self._model.parameters()):
-                raise RuntimeError("HFSource AdamW produced non-finite model weights")
-            return UpdateResult(
-                flops=estimate_train_flops(self._num_params, token_count),
-                metrics={
-                    "loss": loss_sum,
-                    "grad_norm": float(grad_norm),
-                    "mean_logprob": logprob_sum / token_count,
-                },
-            )
+                self._optimizer.step()
+                if any(
+                    not bool(torch.isfinite(p).all()) for p in self._model.parameters()
+                ):
+                    raise RuntimeError(
+                        "HFSource AdamW produced non-finite model weights"
+                    )
+                return UpdateResult(
+                    flops=estimate_train_flops(self._num_params, token_count),
+                    metrics={
+                        "loss": loss_sum,
+                        "grad_norm": float(grad_norm),
+                        "mean_logprob": logprob_sum / token_count,
+                    },
+                )
         finally:
             self._optimizer.zero_grad(set_to_none=True)
-            self._model.train(training)
+            for module, training in modes:
+                module.training = training
 
     def state_dict(self) -> dict[str, Any]:
         """Return versioned plain generation control state, without tensors."""

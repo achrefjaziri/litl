@@ -506,25 +506,37 @@ class LoopDriver:
         directive = self.optimizer.tell(spec, generated_ids, signal)
         update_result = UpdateResult(flops=0.0)
         optimizer_metrics: dict[str, float] = {}
+        metadata = directive.metadata if directive is not None else {}
+        if directive is None:
+            last_metrics = getattr(self.optimizer, "last_metrics", None)
+            if last_metrics is not None:
+                metadata = last_metrics()
+        for key, value in metadata.items():
+            if type(value) is not float:
+                continue
+            if not isinstance(key, str):
+                raise ValueError(f"Optimizer metric key must be a string: {key!r}")
+            if not math.isfinite(value):
+                raise ValueError(
+                    f"Optimizer metric {key!r} must be finite; got {value!r}"
+                )
+            optimizer_metrics[key] = value
         if directive is not None:
-            for key, value in directive.metadata.items():
-                if type(value) is not float:
-                    continue
-                if not isinstance(key, str):
-                    raise ValueError(f"Optimizer metric key must be a string: {key!r}")
-                if not math.isfinite(value):
-                    raise ValueError(
-                        f"Optimizer metric {key!r} must be finite; got {value!r}"
-                    )
-                optimizer_metrics[key] = value
             if not isinstance(self.source, TrainableSource):
                 raise CapabilityMismatchError(
                     "Optimizer returned an update directive for a non-trainable source"
                 )
+            source_seed = int(
+                _hash((self.recipe.loop.seed, step, "source_update"))[:16], 16
+            )
+            used_seeds = {seed, measure_seed, measure_seed ^ (1 << 63)}
+            while source_seed in used_seeds:
+                source_seed = (source_seed + 1) % 2**64
             update = WeightUpdate(
                 self.store.get_by_ids(directive.example_ids),
                 directive.advantages,
                 directive.metadata,
+                seed=source_seed,
             )
             update_result = self.source.update_weights(update)
             self.source_trajectory_key = chain_trajectory_key(
@@ -540,7 +552,7 @@ class LoopDriver:
                     self._resolved_recipe().source.model_dump(mode="json")
                 ),
                 cache_version=getattr(self.source, "cache_version", "1"),
-                seed=seed,
+                seed=source_seed,
             )
         elapsed = self.clock() - started
         self.budget.record_step(

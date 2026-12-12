@@ -10,6 +10,7 @@ import importlib
 import importlib.util
 import inspect
 import json
+import math
 import os
 import random
 import subprocess
@@ -2423,3 +2424,119 @@ def test_jsonl_step_v2_serializes_batch_records_and_split_accounting(
         }
     finally:
         observer.on_run_end({})
+
+
+def test_driver_assigns_reproducible_64_bit_source_update_seeds(tmp_path: Path) -> None:
+    sequences = []
+    for name, recipe_seed in (("first", 17), ("repeat", 17), ("changed", 18)):
+        harness = _harness(tmp_path / name, config=BudgetConfig(max_steps=3))
+        data = harness.driver.recipe.model_dump(mode="json")
+        data["loop"]["seed"] = recipe_seed
+        harness.driver.recipe = RecipeConfig.model_validate(data)
+        harness.driver.run()
+        assert isinstance(harness.source, MockTrainableSource)
+        seeds = [getattr(update, "seed", None) for update in harness.source.updates]
+        assert len(seeds) == 3
+        assert all(type(seed) is int and 0 <= seed < 2**64 for seed in seeds)
+        assert len(set(seeds)) == 3
+        sequences.append(seeds)
+    assert sequences[0] == sequences[1]
+    assert all(a != b for a, b in zip(sequences[0], sequences[2], strict=True))
+    # (seed=17, step=1) and (seed=18, step=0) must not collapse to seed + step.
+    assert sequences[0][1] != sequences[2][0]
+
+
+def test_source_update_seed_survives_checkpoint_continuation(tmp_path: Path) -> None:
+    reference = _harness(
+        tmp_path / "reference", config=BudgetConfig(max_steps=3), checkpoint_every=1
+    )
+    reference.driver.run()
+    interrupted = _harness(
+        tmp_path / "resumed",
+        config=BudgetConfig(max_steps=3),
+        checkpoint_every=1,
+        crash_at=1,
+    )
+    with pytest.raises(InjectedCrash):
+        interrupted.driver.run()
+    resumed = _harness(
+        tmp_path / "resumed", config=BudgetConfig(max_steps=3), checkpoint_every=1
+    )
+    resumed.driver.run(resume_from=tmp_path / "resumed/checkpoints/step_000001")
+    assert isinstance(reference.source, MockTrainableSource)
+    assert isinstance(interrupted.source, MockTrainableSource)
+    assert isinstance(resumed.source, MockTrainableSource)
+    expected = [getattr(u, "seed", None) for u in reference.source.updates]
+    actual = [
+        getattr(u, "seed", None)
+        for u in interrupted.source.updates + resumed.source.updates
+    ]
+    assert all(type(seed) is int for seed in expected)
+    assert actual == expected
+
+
+def test_frozengen_driver_reports_optimizer_metrics_without_source_update(
+    tmp_path: Path,
+) -> None:
+    module = importlib.import_module("litl.optimizers.reinforce")
+    harness = _harness(tmp_path, config=BudgetConfig(max_steps=3))
+    params = {
+        "batch_size": 2,
+        "ema_decay": 0.5,
+        "buffer_size": 3,
+        "buffer_sample_size": 2,
+        "frozengen": True,
+    }
+    harness.driver.optimizer = module.ReinforceOptimizer.from_config(
+        module.ReinforceOptimizerConfig.model_validate(params)
+    )
+    data = harness.driver.recipe.model_dump(mode="json")
+    data["optimizer"] = {"type": "reinforce", "params": params}
+    harness.driver.recipe = RecipeConfig.model_validate(data)
+    harness.driver.run()
+    baseline = 0.0
+    for index, event in enumerate(harness.observer.events):
+        assert event.optimizer_metrics == {
+            "baseline": baseline,
+            "advantage": event.signal.value - baseline,
+            "buffer_size": float(min(3, 2 * (index + 1))),
+        }
+        assert all(math.isfinite(v) for v in event.optimizer_metrics.values())
+        assert event.source_train_flops == 0.0
+        baseline = 0.5 * baseline + 0.5 * event.signal.value
+    assert isinstance(harness.source, MockTrainableSource)
+    assert harness.source.updates == []
+    assert [row["optimizer_metrics"] for row in _events(tmp_path)] == [
+        event.optimizer_metrics for event in harness.observer.events
+    ]
+
+
+@pytest.mark.parametrize("value", [2.0, float("nan"), float("inf"), -float("inf")])
+def test_optional_metrics_hook_is_structural_and_validated_without_directive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    value: float,
+) -> None:
+    harness = _harness(tmp_path, update=False, config=BudgetConfig(max_steps=1))
+    published = {"baseline": 0.0, "advantage": value, "buffer_size": 2.0}
+    reads = []
+
+    def metrics() -> dict[str, float]:
+        # Driver must read after tell, without assuming any REINFORCE class/state.
+        assert harness.optimizer.count == 1
+        reads.append(deepcopy(harness.optimizer.state_dict()))
+        return published
+
+    monkeypatch.setattr(harness.optimizer, "last_metrics", metrics, raising=False)
+    if math.isfinite(value):
+        harness.driver.run()
+        assert harness.observer.events[0].optimizer_metrics == published
+        published["advantage"] = 999.0
+        assert harness.observer.events[0].optimizer_metrics["advantage"] == 2.0
+    else:
+        with pytest.raises(ValueError, match="(?i)(finite|advantage|metric)"):
+            harness.driver.run()
+        assert harness.observer.events == []
+    assert reads == [harness.optimizer.state_dict()]
+    assert isinstance(harness.source, MockTrainableSource)
+    assert harness.source.updates == []

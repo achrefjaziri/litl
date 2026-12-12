@@ -2,8 +2,8 @@
 
 No framework or store is imported or owned here. EpiGen commit
 473ee8cc8eca16db28e16a4a06f362bfda18dff6 initializes its baseline to zero and
-computes advantages before updating it. Buffer sizes here count individual IDs;
-upstream samples whole batches and provides no bounded-capacity default.
+computes advantages before updating it. Replay counts follow replay_unit: individual
+IDs by default, whole batches optionally. None capacity is unbounded.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import random
 from collections import deque
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -41,7 +41,7 @@ def _finite_float(value: object, name: str) -> float:
 
 
 class ReinforceOptimizerConfig(BaseModel):
-    """Frozen optimizer parameters with explicit replay sizes measured in IDs.
+    """Frozen parameters with explicit replay sizes measured in replay_unit.
 
     batch_size and ema_decay use pinned EpiGen defaults. Replay counts are
     required because upstream uses unbounded storage and samples whole batches.
@@ -53,7 +53,9 @@ class ReinforceOptimizerConfig(BaseModel):
 
     batch_size: int = Field(default=32, gt=0, strict=True)
     ema_decay: float = Field(default=0.99, ge=0, le=1, strict=True)
-    buffer_size: int = Field(ge=0, strict=True)
+    buffer_size: int | None = Field(ge=0, strict=True)
+    replay_unit: Literal["example", "batch"] = "example"
+    include_generated: bool = Field(default=False, strict=True)
     buffer_sample_size: int = Field(ge=0, strict=True)
     frozengen: bool = Field(default=False, strict=True)
     nobuffer: bool = Field(default=False, strict=True)
@@ -75,7 +77,8 @@ class ReinforceOptimizer:
         self._config = config
         self._baseline = 0.0
         capacity = 0 if config.nobuffer else config.buffer_size
-        self._buffer: deque[str] = deque(maxlen=capacity)
+        self._buffer: deque[tuple[str, ...]] = deque(maxlen=capacity)
+        self._last_metrics: dict[str, float] = {}
 
     @classmethod
     def from_config(cls, params: BaseModel) -> ReinforceOptimizer:
@@ -104,11 +107,17 @@ class ReinforceOptimizer:
         if type(ctx.seed) is not int:
             raise ValueError("LoopContext.seed must be an integer")
         count = min(self._config.buffer_sample_size, len(self._buffer))
-        ids = tuple(random.Random(ctx.seed).sample(list(self._buffer), count))
+        batches = tuple(random.Random(ctx.seed).sample(list(self._buffer), count))
+        if self._config.replay_unit == "example" and batches:
+            batches = (tuple(item for batch in batches for item in batch),)
         return GenerationSpec(
             id=f"reinforce-{ctx.step}-{ctx.seed}",
             n=self._config.batch_size,
-            evals={"buffer": EvalRequest(batches=(ids,) if ids else ())},
+            evals={
+                "buffer": EvalRequest(
+                    batches=batches, include_generated=self._config.include_generated
+                )
+            },
         )
 
     def tell(
@@ -137,7 +146,9 @@ class ReinforceOptimizer:
             raise ValueError("generated_ids must be a nonempty tuple of nonblank IDs")
         if len(set(generated_ids)) != len(generated_ids):
             raise ValueError("generated_ids must be unique; duplicate IDs received")
-        if set(generated_ids).intersection(self._buffer):
+        if set(generated_ids).intersection(
+            item for batch in self._buffer for item in batch
+        ):
             raise ValueError("generated_ids contains IDs already in the replay buffer")
         reward = _finite_float(signal.value, "Signal reward")
         old_baseline = self._baseline
@@ -147,55 +158,78 @@ class ReinforceOptimizer:
             decay * old_baseline + (1.0 - decay) * reward, "EMA baseline"
         )
         self._baseline = baseline
-        self._buffer.extend(generated_ids)
+        if self._config.replay_unit == "batch":
+            self._buffer.append(generated_ids)
+        else:
+            self._buffer.extend((item,) for item in generated_ids)
+        self._last_metrics = {
+            "baseline": old_baseline,
+            "advantage": advantage,
+            "buffer_size": float(len(self._buffer)),
+        }
         if self._config.frozengen:
             return None
         return UpdateDirective(
             example_ids=generated_ids,
             advantages=(advantage,) * len(generated_ids),
-            metadata={
-                "baseline": old_baseline,
-                "advantage": advantage,
-                "buffer_size": float(len(self._buffer)),
-            },
+            metadata=self.last_metrics(),
         )
 
+    def last_metrics(self) -> dict[str, float]:
+        """Return a detached view of the last successful tell, including frozen runs."""
+        return dict(self._last_metrics)
+
     def state_dict(self) -> dict[str, Any]:
-        """Return detached JSON-safe version, baseline, and FIFO-ordered IDs."""
+        """Return JSON-safe v2 state with FIFO replay in the configured unit."""
         return {
-            "version": 1,
+            "version": 2,
+            "replay_unit": self._config.replay_unit,
             "baseline": self._baseline,
-            "buffer_ids": list(self._buffer),
+            "buffer": (
+                [list(batch) for batch in self._buffer]
+                if self._config.replay_unit == "batch"
+                else [batch[0] for batch in self._buffer]
+            ),
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        """Validate and restore control state without retaining caller containers.
-
-        Raises:
-            ValueError: Keys/version, finite baseline, IDs, or capacity are invalid.
-                Rejected state leaves the optimizer unchanged.
-        """
+        """Validate version, unit, capacity and unique IDs before any mutation."""
         if type(state) is not dict or set(state) != {
             "version",
+            "replay_unit",
             "baseline",
-            "buffer_ids",
+            "buffer",
         }:
             raise ValueError(
-                "Optimizer state requires exactly version, baseline, buffer_ids keys"
+                "Optimizer state requires version, replay_unit, baseline, buffer keys"
             )
-        if type(state["version"]) is not int or state["version"] != 1:
-            raise ValueError("Optimizer state requires integer version=1")
+        if type(state["version"]) is not int or state["version"] != 2:
+            raise ValueError("Optimizer state requires integer version=2")
+        if state["replay_unit"] != self._config.replay_unit:
+            raise ValueError("State replay_unit does not match configured replay_unit")
         baseline = _finite_float(state["baseline"], "State baseline")
-        ids = state["buffer_ids"]
-        if type(ids) is not list or any(
-            type(item) is not str or not item.strip() for item in ids
+        saved = state["buffer"]
+        if type(saved) is not list:
+            raise ValueError("State buffer must be a list")
+        rows = (
+            saved if self._config.replay_unit == "batch" else [[item] for item in saved]
+        )
+        if any(
+            type(batch) is not list
+            or not batch
+            or any(type(item) is not str or not item.strip() for item in batch)
+            for batch in rows
         ):
-            raise ValueError("State buffer_ids must be a list of nonblank string IDs")
+            raise ValueError(
+                "State buffer requires nonempty batches of nonblank string IDs"
+            )
+        ids = [item for batch in rows for item in batch]
         if len(set(ids)) != len(ids):
-            raise ValueError("State buffer_ids must be unique; duplicate IDs received")
+            raise ValueError("State buffer IDs must be unique; duplicate IDs received")
         capacity = 0 if self._config.nobuffer else self._config.buffer_size
-        if len(ids) > capacity:
-            raise ValueError("State buffer_ids exceeds configured replay capacity")
-        buffer = deque(ids, maxlen=capacity)
+        if capacity is not None and len(rows) > capacity:
+            raise ValueError("State buffer exceeds configured replay capacity")
+        buffer = deque((tuple(batch) for batch in rows), maxlen=capacity)
         self._baseline = baseline
         self._buffer = buffer
+        self._last_metrics = {}

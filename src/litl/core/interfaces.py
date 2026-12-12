@@ -311,7 +311,11 @@ class WeightUpdate:
     advantages: tuple[float, ...]
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    seed: int | None = None
+
     def __post_init__(self) -> None:
+        if self.seed is not None and type(self.seed) is not int:
+            raise ValueError("WeightUpdate seed must be a plain integer or None")
         if len(self.examples) != len(self.advantages):
             raise ValueError(
                 f"WeightUpdate examples ({len(self.examples)}) and "
