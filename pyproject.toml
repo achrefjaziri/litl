@@ -87,6 +87,7 @@ testpaths = ["tests"]
 addopts = "--strict-markers"
 markers = [
     "torch: tests requiring optional PyTorch dependencies",
+    "upstream: paired parity tests requiring LITL_UPSTREAM_EPIGEN_DIR",
     "integration: tests requiring live optional backends",
     "gpu: tests requiring CUDA GPUs",
 ]

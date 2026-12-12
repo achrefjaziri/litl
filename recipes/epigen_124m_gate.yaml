@@ -1,0 +1,56 @@
+# World-size-1 EpiGen settings, pinned to 473ee8cc8eca16db28e16a4a06f362bfda18dff6.
+# Short gate horizon; full upstream training uses 6000 outer steps.
+name: epigen-124m-gate
+source:
+  type: hf
+  params:
+    model: gpt2
+    dtype: float32
+    device: cuda
+    lr: 0.000001
+    weight_decay: 0.01
+    max_grad_norm: 1.0
+    max_new_tokens: 512
+    sampling_params:
+      temperature: 1.0
+      top_p: 1.0
+      top_k: 0
+    stop_on_eos: false
+    objective: epigen_upstream
+    gradient_checkpointing: true
+learner:
+  type: hf
+  params:
+    model: gpt2
+    dtype: float32
+    device: cuda
+    lr: 0.00001
+    weight_decay: 0.01
+    max_grad_norm: 1.0
+    sequence_view: completion_only
+    eval_micro_batch: 32
+    gradient_checkpointing: true
+signal:
+  type: epiplexity
+  params:
+    reduction: batch_mean_pooled
+    eval_keys: [buffer]
+optimizer:
+  type: reinforce
+  params:
+    batch_size: 32
+    ema_decay: 0.99
+    replay_unit: batch
+    buffer_size: null
+    buffer_sample_size: 16
+    include_generated: true
+    frozengen: false
+    nobuffer: false
+loop:
+  learner_plan: measure_then_persist
+  rollback_optimizer: fresh
+  probe_steps: 10
+  seed: 42
+  checkpoint_every: 50
+budget:
+  max_steps: 500

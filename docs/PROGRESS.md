@@ -110,3 +110,56 @@ Only verified work is complete. Step 0 was verified with `uv sync --all-groups &
   - Pass B specifies `last_metrics`, state `buffer`, and content fingerprints in place of Pass A's provisional `metrics`, `buffer_ids`, and path IDs. Migrated those expectations and exact resolved defaults, preserving equality, error, atomicity, and numerical assertions. The frozen smoke case now applies the same exact baseline/advantage/buffer assertions as active generation, replacing its obsolete empty-metrics expectation. No Commit 4 paired tests, 124M recipes, or upstream/GPU parity claim.
   - Both required gates exited 0: Torch-free `make check` passed **1,127 tests, 232 deselected (19.69s)**; `uv run --frozen --extra torch env UV_NO_SYNC=1 make check-torch` passed **all 1,359 tests (363.63s)**. Both passed `ruff check .`, `ruff format --check .` (47 files), and `mypy --strict src tests` (39 files). Core used `UV_PROJECT_ENVIRONMENT=/tmp/litl-commit2-core-venv` and a separate mypy cache; explicit discovery confirmed Torch, Transformers, and safetensors absent. Logs: `/tmp/litl-commit3-pass-b-core-final.log` and `/tmp/litl-commit3-pass-b-torch-final.log`.
   - Manual completion-only loss/gradient references cover equal and unequal completion lengths. Seeded dropout updates preserve caller RNGs and restore individual module modes on success/failure; fixed-length generation retains early EOS tokens. Learner completion-only references, tokenizer compatibility, revision forwarding/cache identity, both checkpointing paths, replay atomicity, pooled rewards, and frozen telemetry pass. Both persistent learner plans resume bitwise on CPU. `git diff --check` passes; no commit created.
+
+- [x] Commit 4 — Paired upstream CPU parity and 124M recipes (Pass B verified; uncommitted).
+  - Registered `upstream`; added identical pinned algorithm settings in the
+    500-step/50-checkpoint gate and 6000-step/250-checkpoint full 124M recipes.
+    All Pass A tests and shared fixtures remain byte-identical; no tests changed.
+  - Fixed the live oracle's generator mismatch: per-example forwards assigned
+    the seeded dropout stream differently from upstream's complete-batch forward.
+    The upstream objective now uses one completion-only batch forward/backward
+    and upstream's mean-before-shared-advantage reduction order. Ragged completion
+    masks, distinct advantages, gradient checkpointing, RNG/mode isolation, and
+    failure cleanup remain supported. AdamW settings are unchanged.
+  - The first full gate also exposed a frozen-source serialization mismatch:
+    GPT-2 pretrained safetensors omit the tied `lm_head.weight` alias, while old
+    source snapshots duplicate it. Shared weight values were identical. Upstream
+    snapshots now save canonical parameter names; restore expands known aliases
+    before strict validation. Recorded-policy snapshot layout and legacy full
+    snapshots remain compatible. A separate audit verified compact/legacy restores
+    and atomic rejection of missing canonical or inconsistent tied weights.
+  - All three final gates exited 0:
+    - Torch-free `make check`: **1,140 passed, 247 deselected (38.45s)**.
+      Used `UV_PROJECT_ENVIRONMENT=/tmp/litl-commit2-core-venv` and a separate mypy
+      cache; explicitly verified Torch, Transformers, and safetensors absent.
+    - `uv run --frozen --extra torch env UV_NO_SYNC=1 make check-torch`, with
+      `LITL_UPSTREAM_EPIGEN_DIR` unset: **1,375 passed, 12 skipped (477.75s)**.
+    - `LITL_UPSTREAM_EPIGEN_DIR=/tmp/litl-step10-epigen-upstream uv run --frozen
+      --extra torch env UV_NO_SYNC=1 pytest -m upstream`: **12 passed,
+      1,375 deselected (37.02s)**; one upstream dependency deprecation warning.
+    - Both make gates passed Ruff, formatting (50 files), and strict mypy
+      (42 files). Focused HF source plus gate-recipe smoke: **85 passed (224.71s)**.
+  - The live oracle imports pinned commit
+    `473ee8cc8eca16db28e16a4a06f362bfda18dff6` directly, using local tiny GPT-2,
+    dropout 0.1, EOS, gradient checkpointing, identical batches, and aligned
+    operation seeds. At absolute tolerance 1e-6, maximum standalone reward error
+    was **2.384185791015625e-7**; persistent learner weights/AdamW moments and
+    generator loss/pre-clip/post-clip gradients/post-step weights had **zero**
+    maximum absolute error. Four-step loops (including both ablations) passed
+    1e-5: maximum reward **5.165735883494449e-7**, learner weights **0**,
+    generator weights **1.1920928955078125e-7**, EMA **9.414354964842149e-9**,
+    advantage **5.122820539238751e-7**. Fresh probes preserve persistent state
+    bitwise; all three gate-recipe ablations resume bitwise from step 2 to 4.
+  - One earlier full rerun hit the older measure-then-persist smoke's unchanged
+    15s wall-time gate: 19.557s total, with 19.241s in step 0 and 0.102–0.111s in
+    later steps. The final isolated rerun passed unchanged; older reference/resume
+    loop totals were 1.246–1.544s. No timing threshold or assertion was relaxed.
+  - Final logs: `/tmp/litl-commit4-pass-b-core-final.log`,
+    `/tmp/litl-commit4-pass-b-torch-final-serial.log`, and
+    `/tmp/litl-commit4-pass-b-upstream-final.log`. A temporary observer outside
+    the repository recorded test-local errors without changing computations or
+    assertions: `/tmp/litl-commit4-pass-b-metrics.json`. Snapshot audit:
+    `/tmp/litl-commit4-pass-b-snapshot-audit.log`.
+  - Ready for Commit 5: FineWeb Evaluator and 4×1-GPU dogfooding. No Evaluator code,
+    GPU result, distributed parity, or longer 20–50-step comparison is claimed.
+    `git diff --check` passes; no commit created.

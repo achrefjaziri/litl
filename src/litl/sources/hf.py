@@ -423,34 +423,28 @@ class HFSource:
     ) -> tuple[float, float, int]:
         import torch
 
-        upstream = self._config.objective == "epigen_upstream"
-        sequence = tokens[prompt_len:] if upstream else tokens
-        ids = torch.tensor([sequence], dtype=torch.long, device=self._device)
+        ids = torch.tensor([tokens], dtype=torch.long, device=self._device)
         attention = torch.tensor(
-            [[True if upstream else self._is_target(token) for token in sequence]],
+            [[self._is_target(token) for token in tokens]],
             device=self._device,
         )
         logits = log_probs = selected = loss = prediction = mask = None
         try:
             logits = self._model(
-                input_ids=ids[:, :-1] if upstream else ids,
-                attention_mask=attention[:, :-1].long()
-                if upstream
-                else attention.long(),
+                input_ids=ids,
+                attention_mask=attention.long(),
                 use_cache=False,
             ).logits
-            # The upstream objective uses raw logits; recorded_policy rescales
-            # by the sampling temperature and sums completions per example.
-            prediction = logits[0] if upstream else logits[0, :-1]
+            # Recorded-policy updates rescale by the sampling temperature and
+            # sum completions per example.
+            prediction = logits[0, :-1]
             log_probs = torch.log_softmax(
-                prediction.float() / (1.0 if upstream else sampling.temperature), dim=-1
+                prediction.float() / sampling.temperature, dim=-1
             )
             selected = log_probs.gather(-1, ids[0, 1:, None]).squeeze(-1)
-            mask = attention[0, 1:]
-            if not upstream:
-                mask = mask & (
-                    torch.arange(1, len(tokens), device=self._device) >= prompt_len
-                )
+            mask = attention[0, 1:] & (
+                torch.arange(1, len(tokens), device=self._device) >= prompt_len
+            )
             selected = selected[mask]
             loss = -advantage * selected.sum() / normalizer
             if not bool(torch.isfinite(loss)):
@@ -468,6 +462,59 @@ class HFSource:
             # Release graph references even if forward/backward raises. Gradients
             # themselves are cleared by update_weights' outer finally block.
             del logits, log_probs, selected, loss, prediction, mask, ids, attention
+
+    def _accumulate_upstream_gradient(
+        self, completions: list[list[int]], advantages: tuple[float, ...]
+    ) -> tuple[float, float, int]:
+        """Forward the whole batch so seeded dropout matches upstream EpiGen.
+
+        Right-padding extends the objective to ragged completions; only real
+        completion next-token targets contribute. EOS remains a valid target.
+        """
+        import torch
+
+        lengths = [len(row) for row in completions]
+        width = max(lengths)
+        ids = torch.tensor(
+            [row + [0] * (width - len(row)) for row in completions],
+            dtype=torch.long,
+            device=self._device,
+        )
+        valid = (
+            torch.arange(width, device=self._device)[None, :]
+            < torch.tensor(lengths, device=self._device)[:, None]
+        )
+        count = sum(length - 1 for length in lengths)
+        # Equal-length upstream batches need no mask. Avoid changing the model's
+        # attention path or dropout layout merely by supplying an all-ones mask.
+        attention = (
+            {} if min(lengths) == width else {"attention_mask": valid[:, :-1].long()}
+        )
+        logits = log_probs = selected = loss = weights = None
+        try:
+            logits = self._model(
+                input_ids=ids[:, :-1], use_cache=False, **attention
+            ).logits
+            log_probs = torch.log_softmax(logits, dim=-1)
+            selected = log_probs.gather(-1, ids[:, 1:, None]).squeeze(-1)
+            if min(lengths) == width and all(a == advantages[0] for a in advantages):
+                # Preserve upstream's reduction order for a shared batch advantage.
+                loss = -advantages[0] * selected.mean()
+            else:
+                selected = selected.masked_fill(~valid[:, 1:], 0.0)
+                weights = torch.tensor(
+                    advantages, dtype=selected.dtype, device=self._device
+                )
+                loss = -(selected.sum(dim=1) * weights).sum() / count
+            if not bool(torch.isfinite(loss)):
+                raise ValueError(
+                    "Non-finite HFSource policy loss; check logits and advantages"
+                )
+            result = (float(loss.detach()), float(selected.detach().sum()), count)
+            torch.autograd.backward(loss)
+            return result
+        finally:
+            del logits, log_probs, selected, loss, weights, ids, valid, attention
 
     def update_weights(self, update: WeightUpdate) -> UpdateResult:
         """Apply one clipped AdamW REINFORCE step on stored completion tokens.
@@ -499,11 +546,6 @@ class HFSource:
         # Validate the entire batch before allocating gradients or changing weights.
         validated = [self._validate_example(example) for example in update.examples]
         upstream = self._config.objective == "epigen_upstream"
-        normalizer = (
-            sum(len(tokens) - prompt_len - 1 for tokens, prompt_len, _ in validated)
-            if upstream
-            else len(validated)
-        )
         if update.seed is not None and not 0 <= update.seed < 2**64:
             raise ValueError("WeightUpdate seed must be in [0, 2**64)")
         modes = tuple((module, module.training) for module in self._model.modules())
@@ -525,15 +567,26 @@ class HFSource:
                         torch.cuda.default_generators[device].manual_seed(update.seed)
                 self._model.train(upstream)
                 self._optimizer.zero_grad(set_to_none=True)
-                for (tokens, prompt_len, sampling), advantage in zip(
-                    validated, update.advantages, strict=True
-                ):
-                    loss, logprob, count = self._accumulate_gradient(
-                        tokens, prompt_len, sampling, advantage, normalizer
+                if upstream:
+                    loss_sum, logprob_sum, token_count = (
+                        self._accumulate_upstream_gradient(
+                            [
+                                tokens[prompt_len:]
+                                for tokens, prompt_len, _ in validated
+                            ],
+                            update.advantages,
+                        )
                     )
-                    loss_sum += loss
-                    logprob_sum += logprob
-                    token_count += count
+                else:
+                    for (tokens, prompt_len, sampling), advantage in zip(
+                        validated, update.advantages, strict=True
+                    ):
+                        loss, logprob, count = self._accumulate_gradient(
+                            tokens, prompt_len, sampling, advantage, len(validated)
+                        )
+                        loss_sum += loss
+                        logprob_sum += logprob
+                        token_count += count
                 grad_norm = torch.nn.utils.clip_grad_norm_(
                     self._model.parameters(),
                     self._config.max_grad_norm,
@@ -582,6 +635,18 @@ class HFSource:
             )
         self._generation_count = state["generation_count"]
 
+    def _tied_parameter_aliases(self) -> dict[str, str]:
+        """Map tied parameter names to their first model-owned name."""
+        canonical: dict[int, str] = {}
+        aliases: dict[str, str] = {}
+        for name, parameter in self._model.named_parameters(remove_duplicate=False):
+            identity = id(parameter)
+            if identity in canonical:
+                aliases[name] = canonical[identity]
+            else:
+                canonical[identity] = name
+        return aliases
+
     def snapshot(self, output_dir: Path) -> CheckpointRef:
         """Atomically save safetensors weights and AdamW state under output_dir.
 
@@ -608,11 +673,19 @@ class HFSource:
         staging = Path(tempfile.mkdtemp(prefix=".hf-", suffix=".tmp", dir=output_dir))
         weights: dict[str, Tensor] = {}
         try:
-            # Clone each entry to break tied storage for save_file; load_state_dict
-            # restores into the existing model, preserving its parameter tying.
+            # Upstream-profile snapshots use canonical parameter names, matching
+            # GPT-2 pretrained safetensors. Retain the recorded-policy file layout.
+            aliases = (
+                self._tied_parameter_aliases()
+                if self._config.objective == "epigen_upstream"
+                else {}
+            )
+            # Clone retained entries to isolate buffers and any shared storage
+            # beyond parameter aliases. Restore preserves the live model's ties.
             weights = {
                 name: tensor.detach().cpu().contiguous().clone()
                 for name, tensor in self._model.state_dict().items()
+                if name not in aliases
             }
             save_file(weights, staging / "model.safetensors")
             torch.save(self._optimizer.state_dict(), staging / "optimizer.pt")
@@ -654,6 +727,10 @@ class HFSource:
         optimizer_state = optimizer = None
         try:
             current = self._model.state_dict()
+            aliases = self._tied_parameter_aliases()
+            for alias, canonical in aliases.items():
+                if alias not in weights and canonical in weights:
+                    weights[alias] = weights[canonical]
             if weights.keys() != current.keys():
                 raise ValueError("HFSource snapshot model weight names do not match")
             for name, weight in weights.items():
@@ -663,6 +740,11 @@ class HFSource:
                     or not bool(torch.isfinite(weight).all())
                 ):
                     raise ValueError(f"Invalid HFSource snapshot weight: {name}")
+            for alias, canonical in aliases.items():
+                if not torch.equal(weights[alias], weights[canonical]):
+                    raise ValueError(
+                        f"HFSource snapshot tied weights disagree: {alias}, {canonical}"
+                    )
             optimizer_state = torch.load(
                 path / "optimizer.pt", map_location="cpu", weights_only=True
             )

@@ -8,23 +8,22 @@ checkout before Phase 0 implementation. Immutable upstream sources:
 [reward](https://github.com/eysu35/EpiGen/blob/473ee8cc8eca16db28e16a4a06f362bfda18dff6/datagen/reward.py),
 and [buffer](https://github.com/eysu35/EpiGen/blob/473ee8cc8eca16db28e16a4a06f362bfda18dff6/datagen/buffer.py).
 
-Phase 0 fixes independent correctness and memory issues. It does not establish
-upstream algorithm parity. The table distinguishes future comparison targets
-from framework choices; planned entries are not implementation or verification
-claims. No `BatchLoss`, `EvalRequest`, `learner_plan`, `epigen_upstream`, 124M
-recipe, or paired-run/GPU result is introduced in Commit 1.
+Commit 4 verifies the controlled-input, world-size-1 paired CPU oracle on a tiny
+GPT-2 with dropout 0.1 and gradient checkpointing. The table separates this
+bounded numerical comparison from deliberate framework differences. Longer
+20–50-step comparisons, FineWeb evaluation, and GPU dogfooding remain pending.
 
 ## Pinned comparison table
 
 | Item | Pinned upstream behavior | litl status / comparison boundary | Classification |
 | --- | --- | --- | --- |
-| Experiment defaults | `H=6000`, `S=10`, `batch_size=32`, `seq_len=512`, `lr_learner=1e-5`, `lr_generator=1e-6`, `tau=1.0`, `beta=0.99`, `sample_from_buffer=16`, `seed=42`, empty prompt. | Reproduce resolved defaults in future parity configuration; the four-step CPU smoke deliberately uses small sizes. Generation size belongs to the optimizer; update count belongs to `loop.probe_steps`. | planned parity target (Commits 2–4) |
-| Reward evaluation population and reduction | Sample whole historical batches without replacement, append the current batch, average the mean causal losses of those batches, then subtract post-training loss from pre-training loss. | Current smoke sums named evaluation loss drops and has zero reward with empty replay. Commit 2 supports grouped requests and optional generated-batch inclusion. Commit 3 adds `batch_mean_pooled` and configurable current-batch inclusion. | planned parity target (Commits 2–4) |
-| Temporary reward learner | Deep-copy learner weights; use fresh AdamW with `weight_decay=0.01`; take `S` updates for the reward, then discard the copy. | Commit 2 supports `rollback_optimizer=fresh` with isolated temporary AdamW; carried moments remain the default. Commit 3 supplies completion-only sequence semantics; paired configuration verification remains pending. | planned parity target (Commits 2–4) |
-| Persistent learner and update order | Compute reward first, then take `S` persistent learner updates, update generator using `reward - old_baseline`, update EMA, and append current tokens to replay. | Commit 2 supports `learner_plan=measure_then_persist` with separate deterministic seeds and split compute accounting. Baseline arithmetic agrees for a supplied scalar reward; end-to-end upstream parity remains pending. | planned parity target (Commits 2–4) |
-| Replay sampling unit | `Buffer(maxlen=None)` stores tensors for entire generated batches; `sample_from_buffer=16` counts batches at world size 1. | Commit 3 adds whole-batch FIFO replay with unbounded capacity when `buffer_size=None`; example replay remains the default. | planned parity target (Commits 2–4) |
-| Generator objective, token boundaries, and modes | Generation conditions on EOS for an empty prompt and returns only `seq_len` sampled tokens. REINFORCE averages next-token log-probabilities over returned tokens, runs in train mode, clips at 1.0, and uses AdamW with weight decay 0.01. | Current HFSource retains prompt tokens, sums completion log-probabilities per example and averages over examples, disables dropout during recomputation, and applies recorded temperature. Commit 3 adds `epigen_upstream` train-mode completion-only token-mean updates and fixed-length generation; paired verification at `tau=1` remains pending. | planned parity target (Commits 2–4) |
-| Sampling and ablations | Untruncated full-softmax sampling with temperature; `frozengen.yaml` sets `freeze_generator=true`; `nobuffer.yaml` sets `reward_mode=no_buffer` and evaluates current tokens. | Full-softmax provenance and frozen-generator updates are supported. Commit 3 supports current-batch-only no-buffer requests and frozen-generator metrics. Non-unit-temperature comparisons must declare policy/objective treatment. | planned parity target (Commits 2–4) |
+| Experiment defaults | `H=6000`, `S=10`, `batch_size=32`, `seq_len=512`, `lr_learner=1e-5`, `lr_generator=1e-6`, `tau=1.0`, `beta=0.99`, `sample_from_buffer=16`, `seed=42`, empty prompt. | The gate/full 124M recipes pin these settings, with 500/6000 outer steps and checkpoint intervals 50/250. CPU tests override local model/device and workload/checkpoint sizes. Generation size belongs to the optimizer; update count belongs to `loop.probe_steps`. | paired CPU scope (Commit 4) |
+| Reward evaluation population and reduction | Sample whole historical batches without replacement, append the current batch, average the mean causal losses of those batches, then subtract post-training loss from pre-training loss. | The 124M recipes select `batch_mean_pooled`, `eval_keys=[buffer]`, and `include_generated=true`. The paired oracle verifies current-only and current-plus-replay reward, including after persistent AdamW has non-zero moments. The older `examples/epigen_smoke.yaml` retains its distinct smoke settings. | paired CPU scope (Commit 4) |
+| Temporary reward learner | Deep-copy learner weights; use fresh AdamW with `weight_decay=0.01`; take `S` updates for the reward, then discard the copy. | `rollback_optimizer=fresh` uses temporary AdamW over the persistent parameters with weight rollback. Paired completion-only probes match upstream reward within 1e-6 and preserve persistent weights and AdamW state bitwise. | paired CPU scope (Commit 4) |
+| Persistent learner and update order | Compute reward first, then take `S` persistent learner updates, update generator using `reward - old_baseline`, update EMA, and append current tokens to replay. | `measure_then_persist` with aligned per-operation seeds matches persistent learner weights/moments within 1e-6. Four-step paired loops match reward, EMA, advantage, learner weights, and generator weights within 1e-5; accounting separates measurement and persistent work. | paired CPU scope (Commit 4) |
+| Replay sampling unit | `Buffer(maxlen=None)` stores tensors for entire generated batches; `sample_from_buffer=16` counts batches at world size 1. | Both 124M recipes use `replay_unit=batch`, `buffer_size=null`, and `buffer_sample_size=16`. Paired loops feed matching historical batch indices to the real upstream Buffer; example replay remains available. | paired CPU scope (Commit 4) |
+| Generator objective, token boundaries, and modes | Generation conditions on EOS for an empty prompt and returns only `seq_len` sampled tokens. REINFORCE averages next-token log-probabilities over returned tokens, runs in train mode, clips at 1.0, and uses AdamW with weight decay 0.01. | `epigen_upstream` slices completions before one batched train-mode forward, uses the upstream token mean and shared advantage reduction order, clips at 1.0, and applies AdamW with weight decay 0.01. Loss, gradients before/after clipping, and post-step weights match within 1e-6 with dropout 0.1. `stop_on_eos=false` retains fixed-length completions. The recorded-policy objective retains its separate behavior. | paired CPU scope (Commit 4) |
+| Sampling and ablations | Untruncated full-softmax sampling with temperature; `frozengen.yaml` sets `freeze_generator=true`; `nobuffer.yaml` sets `reward_mode=no_buffer` and evaluates current tokens. | Full-softmax provenance, current-only no-buffer reward, and frozen-generator bookkeeping pass paired four-step CPU checks. Non-unit-temperature comparisons still require a declared policy/objective treatment. | paired CPU scope (Commit 4) |
 | FP32 trainable master weights | `GPT2LMHeadModel.from_pretrained` and `GPT2Config()` construction use the standard FP32 default; the pinned training/reward code supplies no reduced-precision dtype, casts, or autocast. FP32 default confirmed by code inspection, not a GPU experiment. | Phase 0 enforces `dtype="float32"` for both trainable roles and rejects 16-bit master weights. The restriction is a deliberate API policy; FP32 itself matches upstream's default. | deliberate litl deviation |
 | Randomness | Seed global Torch, NumPy, and Python streams with `seed + rank`; sampling consumes those streams. | Source/learner preserve caller RNGs; optimizer and hooks use local/scoped streams. Paired comparisons must explicitly control inputs and RNG alignment instead of assuming seed equality gives identical trajectories. | deliberate litl deviation |
 | Slot boundaries | Upstream functions exchange Torch models and token tensors directly. | Slots exchange plain Python, NumPy, or Pydantic values. No raw framework tensors cross boundaries. | deliberate litl deviation |
@@ -32,7 +31,7 @@ recipe, or paired-run/GPU result is introduced in Commit 1.
 | Resume | Periodic saves contain learner pretrained files; final saves contain learner and generator weights. The training loop does not restore full optimizer/buffer/RNG continuation state. | Atomic checkpoints preserve weights, AdamW, buffer, control, store view, RNG, budget and trajectory identity for exact CPU resume. | deliberate litl deviation |
 | Cached FLOPs | No litl-style content-addressed generation/probe cache or logical cache-hit budget. | Cached generation/probe work retains logical FLOPs and counters for comparisons. Wall time records execution; logical FLOPs do not claim physical work was recomputed on a hit. | deliberate litl deviation |
 | Held-out data and leakage | OpenWebText evaluation defaults to 500,000 tokens. `eval_offset >= real_train_tokens` is asserted only when a real-data learner contribution is active. | Track A plans a fixed 1M-token FineWeb slice with an unconditional startup non-overlap check against declared real training tokens. The stronger check and dataset change remain future Step 12 work. | deliberate litl deviation |
-| Paired reference topology | The entry point supports distributed training, splits batch/replay counts per rank, and synchronizes rewards for the EMA. | First paired reference uses `world_size=1` to isolate algorithm behavior; it makes no distributed equivalence claim. The four-GPU health soak is a separate later gate. | deliberate litl deviation |
+| Paired reference topology | The entry point supports distributed training, splits batch/replay counts per rank, and synchronizes rewards for the EMA. | First paired reference uses `world_size=1` to isolate algorithm behavior; it makes no distributed equivalence claim. Commit 5 adds four independent 1-GPU dogfooding runs; distributed parity is not claimed. | deliberate litl deviation |
 
 The three YAML configs are standalone; no inheritance supplies hidden defaults.
 Their tags/output directories also differ. `train.slurm` launches two ranks, so
@@ -43,12 +42,13 @@ in code, not in the YAML. No reduced-precision dtype is specified there either.
 
 ## Completion gates
 
-Before claiming parity, declare resolved configs, initial weights, token inputs,
-sampling/RNG alignment, and numerical tolerances for a world-size-1 paired run
-of 20–50 steps. Compare per-step rewards, buffer losses, and generator objective.
-Only after that passes, run the four-GPU memory/reward/resume health soak.
-FineWeb perplexity and frozen-generator comparisons are diagnostics; a short-seed
-baseline win is not a gate. Both gates remain pending after Commit 3; local unit verification is not a paired upstream or GPU result.
+Commit 4 establishes the tiny-model CPU comparison described below, not a
+full-scale or distributed fidelity claim. A longer world-size-1 paired run of
+20–50 steps must still declare resolved configs, initial weights, token inputs,
+RNG alignment, and tolerances, and compare rewards, buffer losses, and generator
+objective. Commit 5 owns the FineWeb Evaluator and 4×1-GPU memory/reward/resume
+dogfooding. FineWeb perplexity and frozen-generator comparisons are diagnostics;
+a short-seed baseline win is not a gate. No GPU result is claimed here.
 
 ## Commit 2 contract boundary
 
@@ -59,7 +59,8 @@ persistent updates, and measurement followed by persistence;
 `StepEvent` v2 splits measurement/update FLOPs and persistent step counts, while
 budgets include both phases. Fresh probes preserve persistent optimizer moments.
 
-These contracts enable later fidelity work but do not establish parity.
+These contracts enabled the bounded Commit 4 CPU comparison; the contracts alone
+do not establish numerical parity.
 The original key-sum/example-replay defaults remain available. Commit 3 adds
 batch-mean pooling, whole-batch replay, generated-batch inclusion, upstream source
 objectives, and completion-only learner views. The upstream objective uses raw
@@ -68,5 +69,61 @@ completion next-token targets, and isolated seeded dropout. Non-unit sampling
 temperatures require an explicit comparison-policy declaration. Tokenizer content
 fingerprints guard token compatibility; revision pins and gradient checkpointing
 are supported by both HF roles. Local verification status is in PROGRESS.
-124M recipes, paired upstream comparisons, and GPU gates remain deferred.
+Commit 4 supplies the [gate recipe](../recipes/epigen_124m_gate.yaml),
+[full recipe](../recipes/full_scale/epigen_124m_full.yaml), and paired CPU oracle.
+GPU gates remain pending.
 Cache-hit FLOPs retain logical-work accounting.
+
+## Commit 4 paired CPU oracle
+
+The paired CPU oracle uses the pinned upstream functions directly, identical
+tiny GPT-2 weights and completion batches, EOS targets, dropout 0.1 in all three
+GPT-2 dropout settings, gradient checkpointing, and explicit per-operation RNG
+alignment. Standalone reward, persistent learner, and generator comparisons use
+absolute tolerance 1e-6; four-step loop comparisons use 1e-5, including frozen
+generation and no-buffer ablations. Fresh probes preserve persistent weights
+and AdamW state bitwise. Gate-recipe CPU tests pass bitwise resume from step 2
+to 4 across telemetry (excluding elapsed time), both model weights, and AdamW state
+in the default, frozen-generator, and no-buffer configurations.
+
+Pass A found generator loss/pre-clip/post-clip/weight errors of 0.0148410797 /
+0.952441126 / 0.077064842 / 2.00048089e-6. Per-example forwards consumed the
+seeded dropout stream layer-by-layer for each example, while upstream consumed
+it layer-by-layer for the entire batch. Seeding alone could not align the masks.
+The fix uses one batched completion forward/backward and preserves upstream's
+mean-before-shared-advantage reduction order. Ragged completion masks and distinct
+per-example advantages remain supported. AdamW settings, gradient checkpointing,
+RNG isolation, and finally-based gradient/mode cleanup are unchanged.
+
+Upstream-profile source snapshots store tied parameters once under their first
+named-parameter key (GPT-2's embedding, as in its pretrained safetensors file).
+Restore expands known aliases before strict validation/loading and accepts older
+full-state snapshots. The recorded-policy snapshot layout remains unchanged.
+This resolves a frozen-source file comparison mismatch without changing weights.
+
+The pinned 124M CUDA recipes use 500/6000 outer steps and checkpoint intervals
+50/250 respectively. Final gate results and measured errors are recorded in
+[PROGRESS](PROGRESS.md). FineWeb evaluation and 4×1-GPU dogfooding belong to Commit 5.
+
+Measured maximum absolute errors against the pinned checkout, on CPU with
+Python 3.12.3, Torch 2.15.0, Transformers 4.57.6, and safetensors 0.8.0:
+
+| Comparison | Maximum error | Absolute tolerance |
+| --- | ---: | ---: |
+| Standalone reward, including warm AdamW histories | 2.384185791015625e-7 | 1e-6 |
+| Persistent learner weights and AdamW moments | 0 | 1e-6 |
+| Generator loss, pre-clip/post-clip gradients, post-step weights | 0 | 1e-6 |
+| Four-step loop reward (all ablations) | 5.165735883494449e-7 | 1e-5 |
+| Four-step loop learner weights | 0 | 1e-5 |
+| Four-step loop generator weights | 1.1920928955078125e-7 | 1e-5 |
+| Four-step loop EMA baseline (before/after) | 9.414354964842149e-9 | 1e-5 |
+| Four-step loop advantage | 5.122820539238751e-7 | 1e-5 |
+
+The small reward differences reflect litl's FP64 accumulation of FP32 token
+losses versus upstream's FP32 batch means. Shared-advantage generator checks are
+exact on this CPU fixture; different measured loop rewards explain the small
+subsequent generator weight differences. These values are observations for the
+pinned local environment, not universal bitwise guarantees across backends.
+
+All three Commit 4 gates pass; see [PROGRESS](PROGRESS.md) for counts and logs.
+The repository is ready for Commit 5: FineWeb Evaluator and 4×1-GPU dogfooding.
