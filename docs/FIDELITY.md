@@ -11,7 +11,7 @@ and [buffer](https://github.com/eysu35/EpiGen/blob/473ee8cc8eca16db28e16a4a06f36
 Commit 4 verifies the controlled-input, world-size-1 paired CPU oracle on a tiny
 GPT-2 with dropout 0.1 and gradient checkpointing. The table separates this
 bounded numerical comparison from deliberate framework differences. Longer
-20–50-step comparisons, FineWeb evaluation, and GPU dogfooding remain pending.
+20–50-step comparisons, live FineWeb measurements, and GPU dogfooding remain pending.
 
 ## Pinned comparison table
 
@@ -30,8 +30,8 @@ bounded numerical comparison from deliberate framework differences. Longer
 | Payload ownership and retention | The upstream buffer retains detached batch tensors with unbounded default capacity. | ExampleStore owns payloads, with unique IDs referenced by replay/cache. Bounded replay is explicit; a parity run must avoid eviction during its comparison horizon. | deliberate litl deviation |
 | Resume | Periodic saves contain learner pretrained files; final saves contain learner and generator weights. The training loop does not restore full optimizer/buffer/RNG continuation state. | Atomic checkpoints preserve weights, AdamW, buffer, control, store view, RNG, budget and trajectory identity for exact CPU resume. | deliberate litl deviation |
 | Cached FLOPs | No litl-style content-addressed generation/probe cache or logical cache-hit budget. | Cached generation/probe work retains logical FLOPs and counters for comparisons. Wall time records execution; logical FLOPs do not claim physical work was recomputed on a hit. | deliberate litl deviation |
-| Held-out data and leakage | OpenWebText evaluation defaults to 500,000 tokens. `eval_offset >= real_train_tokens` is asserted only when a real-data learner contribution is active. | Track A plans a fixed 1M-token FineWeb slice with an unconditional startup non-overlap check against declared real training tokens. The stronger check and dataset change remain future Step 12 work. | deliberate litl deviation |
-| Paired reference topology | The entry point supports distributed training, splits batch/replay counts per rank, and synchronizes rewards for the EMA. | First paired reference uses `world_size=1` to isolate algorithm behavior; it makes no distributed equivalence claim. Commit 5 adds four independent 1-GPU dogfooding runs; distributed parity is not claimed. | deliberate litl deviation |
+| Held-out data and leakage | OpenWebText evaluation defaults to 500,000 tokens. `eval_offset >= real_train_tokens` is asserted only when a real-data learner contribution is active. | Commit 5 supplies a fixed 1M-input-token FineWeb slice and unconditional startup non-overlap check (`eval_offset >= real_train_tokens`). Dataset revisions, tokenizers, and source order must match across comparisons; no live FineWeb result is claimed. | deliberate litl deviation |
+| Paired reference topology | The entry point supports distributed training, splits batch/replay counts per rank, and synchronizes rewards for the EMA. | First paired reference uses `world_size=1` to isolate algorithm behavior; it makes no distributed equivalence claim. Four independent 1-GPU dogfooding runs remain pending; distributed parity is not claimed. | deliberate litl deviation |
 
 The three YAML configs are standalone; no inheritance supplies hidden defaults.
 Their tags/output directories also differ. `train.slurm` launches two ranks, so
@@ -126,4 +126,31 @@ subsequent generator weight differences. These values are observations for the
 pinned local environment, not universal bitwise guarantees across backends.
 
 All three Commit 4 gates pass; see [PROGRESS](PROGRESS.md) for counts and logs.
-The repository is ready for Commit 5: FineWeb Evaluator and 4×1-GPU dogfooding.
+Commit 5 implements the evaluation path below; 4×1-GPU dogfooding remains pending.
+
+
+## Commit 5 evaluation boundary
+
+`hf_perplexity` and `litl eval` score litl learner snapshots and upstream HF
+`save_pretrained` checkpoints through the same FP32 causal-loss path. The default
+is `HuggingFaceFW/fineweb` / `sample-10BT` / `train`, streaming in source order,
+with optional `dataset_revision`. Tokenization adds no special tokens or record
+separators. The exact input-token interval is
+`[eval_offset, eval_offset + eval_tokens)`, default length 1,000,000; exhaustion
+is an error. The unconditional validation `eval_offset >= real_train_tokens`
+uses declared counts in this same stream and does not discover undeclared overlap.
+Local UTF-8/JSONL text and JSON/NumPy token fixtures provide offline verification.
+
+Non-overlapping chunks contain at most 512 tokens, including a partial tail;
+loss excludes cross-chunk transitions and padding. Singleton tails have no target.
+FP32 cross-entropies are accumulated in FP64 over valid next-token targets;
+perplexity is their mean's exponential. Reported `eval_tokens` is the input count,
+not the target count. These dataset/chunking choices are explicit litl evaluation
+contracts, not a claim of equivalence to upstream OpenWebText preprocessing.
+Chunk caches follow tokenizer content identity. EvalEvents preserve training
+checkpoint FLOPs and wall time; post-hoc evaluation cost is not added to them.
+
+The CPU checkpoint-format and micro-batch comparisons are tracked in PROGRESS.
+Live FineWeb measurements and 4×1-GPU dogfooding remain pending and are not part
+of this implementation gate. Existing paired upstream algorithm tests must pass
+unchanged; no distributed or longer-run fidelity claim follows from this work.

@@ -30,6 +30,9 @@ reinforce = "litl.optimizers.reinforce:ReinforceOptimizer"
 [project.entry-points."litl.signals"]
 epiplexity = "litl.signals.epiplexity:EpiplexitySignal"
 
+[project.entry-points."litl.evaluators"]
+hf_perplexity = "litl.evaluators.hf:HFPerplexityEvaluator"
+
 [project.optional-dependencies]
 torch = [
     "torch>=2.6,<3",

@@ -14,8 +14,8 @@ uv sync --extra torch   # Also install Torch, Transformers, and safetensors
 ```
 
 With pip, use `pip install -e .` for core or `pip install -e '.[torch]'` for HF
-execution. The optional `litl[torch]` dependencies load when an HF slot is
-constructed. CLI help and recipe validation work without them. Core installation
+execution. The optional `litl[torch]` dependencies load when an HF source or
+learner is constructed, or when an HF evaluator runs. CLI help and recipe validation work without them. Core installation
 does not run HF models; other extras are currently placeholders.
 
 ## Six-slot architecture
@@ -29,8 +29,8 @@ does not run HF models; other extras are currently placeholders.
 | Trainer | Train a final model from a dataset or RL environment. |
 | Evaluator | Measure a model on an evaluation task. |
 
-The search loop uses the first four slots. Trainer/evaluator adapters and scaling
-commands are later ladder steps. Observers consume events without changing the
+The search loop uses the first four slots. `hf_perplexity` evaluates saved
+checkpoints through `litl eval`; trainer/scaling commands remain later steps. Observers consume events without changing the
 run. Slots exchange plain Python, NumPy, or Pydantic values, never framework
 tensors. Source capabilities are sets checked against optimizer requirements.
 
@@ -144,3 +144,57 @@ Epiplexity sums the token-weighted group loss drops. `StepEvent` v2 records
 these groups plus `measure_learner_flops`, `update_learner_flops`, and
 `persistent_learner_steps`; combined FLOPs propagate unknown (`None`) values.
 Cache and checkpoint records use schema v2. The CPU smoke uses `persistent`.
+
+
+## Post-hoc perplexity
+
+Evaluate all completed learner checkpoints in a run, a single `step_XXXXXX`, a
+`learner/hf` snapshot, or an upstream Hugging Face `save_pretrained` directory:
+
+```bash
+uv run --extra torch litl eval runs/smoke --config local_eval.yaml --out eval.jsonl
+uv run --extra torch litl eval /path/to/hf-checkpoint --config local_eval.yaml
+```
+
+A flat, offline `local_eval.yaml` can contain:
+
+```yaml
+dataset_source: local_text
+dataset_path: /path/to/heldout.txt
+eval_tokens: 10000
+seq_len: 512
+eval_offset: 0
+real_train_tokens: 0
+eval_micro_batch: 32
+device: cpu
+dtype: float32
+```
+
+The default evaluator is `--type hf_perplexity`. Repeat `--set eval_offset=...`
+to override flat configuration fields. `local_text` accepts UTF-8 lines or `.jsonl`
+records with a `text` string; `local_tokens` accepts a JSON integer list or a 1D
+integer `.npy` array. The checkpoint's tokenizer is used unless `tokenizer` is set.
+Text is tokenized in order without added special tokens or record separators.
+
+For FineWeb, use `dataset_source: fineweb` and omit `dataset_path`. Defaults are
+`dataset_name: HuggingFaceFW/fineweb`, `dataset_config: sample-10BT`,
+`dataset_split: train`, and `eval_tokens: 1000000`. Set `dataset_revision` to a
+pinned dataset commit for reproducible comparisons. FineWeb requires the optional
+Hugging Face `datasets` package (for example, run with
+`uv run --extra torch --with datasets litl eval ...`); local evaluation does not.
+
+Evaluation consumes exactly `[eval_offset, eval_offset + eval_tokens)` from the
+token stream and fails if it is short. Configuration must satisfy
+`eval_offset >= real_train_tokens` before any model load or output creation.
+Declare real training token counts in the same stream/tokenizer; this guard does
+not detect undeclared overlap. Chunks are non-overlapping, at most `seq_len`
+tokens, including the final partial chunk. Loss averages next-token targets,
+excluding padding and cross-chunk transitions; a singleton tail has no target.
+`eval_tokens` counts input tokens, and `perplexity = exp(loss)`. Only float32 is
+supported; `eval_micro_batch: null` evaluates all chunks in one forward.
+
+Output is EvalEvent v1 JSONL, ordered by completed checkpoint step. FLOPs and wall
+time are copied from training checkpoint state; standalone checkpoints without
+run state report step 0, null FLOPs, and 0.0 seconds. `--out` is atomically replaced
+after all evaluations succeed; omit it for flushed stdout records. Checkpoint
+files are read-only. CPU verification does not imply live FineWeb or GPU results.

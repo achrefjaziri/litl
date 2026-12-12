@@ -1623,3 +1623,314 @@ def test_cli_fresh_out_accepts_missing_or_empty_directory(
     assert (output / "manifest.json").is_file()
     assert (output / "store" / "index.json").is_file()
     assert len(_step_records(output)) == 5
+
+
+@pytest.mark.parametrize(
+    "arguments,expected_exit,diagnostic",
+    [
+        (["eval", "--help"], 0, "--config"),
+        (["eval"], 2, "required"),
+        (["eval", "checkpoint", "--config"], 2, "expected one argument"),
+        (
+            [
+                "eval",
+                "checkpoint",
+                "--config",
+                "eval.yaml",
+                "--out",
+                "out.jsonl",
+                "--unknown-option",
+            ],
+            2,
+            "unrecognized arguments",
+        ),
+    ],
+)
+def test_cli_eval_argument_parsing_is_stdlib_only(
+    arguments: list[str], expected_exit: int, diagnostic: str
+) -> None:
+    # Block runtime imports even when caught, and audit every newly loaded module.
+    script = f"""
+import importlib.abc
+import sys
+
+attempted = []
+initial = set(sys.modules)
+allowed = sys.stdlib_module_names | {{"litl"}}
+blocked = (
+    "litl.core", "pydantic", "numpy", "pyarrow", "torch", "transformers",
+    "safetensors", "datasets",
+)
+
+def forbidden(name):
+    return name == "litl.core" or name.startswith("litl.core.") or (
+        name.split(".")[0] not in allowed
+    )
+
+class StdlibOnly(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if any(fullname == root or fullname.startswith(root + ".") for root in blocked):
+            attempted.append(fullname)
+            raise AssertionError("Unexpected CLI runtime import: " + fullname)
+        return None
+
+sys.meta_path.insert(0, StdlibOnly())
+from litl.cli import main
+try:
+    main({arguments!r})
+except SystemExit as error:
+    assert error.code == {expected_exit}, error.code
+else:
+    raise AssertionError("Parsing must finish before runtime loading")
+assert attempted == []
+assert not any(forbidden(name) for name in set(sys.modules) - initial)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    output = result.stdout if expected_exit == 0 else result.stderr
+    assert "usage:" in output.lower()
+    # Unknown subcommand errors must not masquerade as eval syntax coverage.
+    assert diagnostic in output.lower()
+    if expected_exit == 0:
+        assert "--out" in output and "--set" in output
+
+
+def test_cli_eval_rejects_leakage_before_backend_import_or_output(
+    tmp_path: Path,
+) -> None:
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    output = tmp_path / "eval.jsonl"
+    config = tmp_path / "eval.yaml"
+    config.write_text("dataset_source: fineweb\n", encoding="utf-8")
+    arguments = [
+        "eval",
+        str(checkpoint),
+        "--config",
+        str(config),
+        "--out",
+        str(output),
+        "--set",
+        "eval_offset=100",
+        "--set",
+        "real_train_tokens=500",
+    ]
+    script = f"""
+import importlib.abc
+import sys
+from pathlib import Path
+
+blocked = {{"torch", "transformers", "safetensors", "datasets"}}
+attempted = []
+assert not any(name.split(".")[0] in blocked for name in sys.modules)
+class NoBackend(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in blocked:
+            attempted.append(fullname)
+            raise AssertionError("Unexpected backend import: " + fullname)
+        return None
+sys.meta_path.insert(0, NoBackend())
+from litl.cli import main
+from litl.core.errors import RecipeValidationError
+
+# Observe the handled domain error without depending on a private CLI helper.
+errors = []
+def trace(frame, event, arg):
+    if event == "exception" and isinstance(arg[1], RecipeValidationError):
+        errors.append(arg[1])
+    return trace
+sys.settrace(trace)
+try:
+    status = main({arguments!r})
+finally:
+    sys.settrace(None)
+assert status == 1, status
+assert any("eval_offset" in str(error) and "real_train_tokens" in str(error)
+           for error in errors), "Leakage must be a RecipeValidationError"
+assert attempted == []
+assert not any(name.split(".")[0] in blocked for name in sys.modules)
+assert not Path({str(output)!r}).exists()
+raise SystemExit(status)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        env=_offline_hf_environment(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert result.stdout == ""
+    assert not output.exists()
+    assert list(checkpoint.iterdir()) == []
+    assert "Traceback" not in result.stderr
+    assert len(result.stderr.strip().splitlines()) == 1
+    assert result.stderr.startswith("litl:")
+    assert "eval_offset" in result.stderr and "real_train_tokens" in result.stderr
+
+
+def _eval_cli(arguments: list[str]) -> subprocess.CompletedProcess[str]:
+    executable = shutil.which("litl")
+    assert executable is not None, "Install the litl console script"
+    # A fresh process imports optional backends only for marked callers.
+    return subprocess.run(
+        [executable, *arguments],
+        cwd=ROOT,
+        env=_offline_hf_environment(),
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+
+
+def _write_local_eval_config(tmp_path: Path, model: Path) -> Path:
+    data = tmp_path / "heldout.txt"
+    data.write_text(
+        " ".join(f"t{3 + index % 61}" for index in range(80)), encoding="utf-8"
+    )
+    config = tmp_path / "local_eval.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "dataset_source": "local_text",
+                "dataset_path": str(data),
+                "tokenizer": str(model),
+                "eval_tokens": 40,
+                "seq_len": 8,
+                "eval_offset": 8,
+                "real_train_tokens": 8,
+                "eval_micro_batch": 2,
+                "device": "cpu",
+                "dtype": "float32",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return config
+
+
+def _read_eval_events(path: Path) -> list[EvalEvent]:
+    import math
+
+    def reject_constant(value: str) -> Any:
+        raise AssertionError(f"Non-finite JSON constant: {value}")
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines, "Evaluation must emit at least one JSON line"
+    events = []
+    for line in lines:
+        record = json.loads(line, parse_constant=reject_constant)
+        assert record.pop("event_type") == "eval"
+        event = EvalEvent(**record)
+        assert event.schema_version == 1
+        assert type(event.step) is int and event.step >= 0
+        assert type(event.wall_clock_seconds) is float
+        assert math.isfinite(event.wall_clock_seconds) and event.wall_clock_seconds >= 0
+        assert event.cumulative_flops is None or (
+            type(event.cumulative_flops) is float
+            and math.isfinite(event.cumulative_flops)
+            and event.cumulative_flops >= 0
+        )
+        assert {
+            "loss",
+            "perplexity",
+            "eval_tokens",
+            "num_chunks",
+        } <= event.metrics.keys()
+        assert all(
+            type(value) is float and math.isfinite(value)
+            for value in event.metrics.values()
+        )
+        assert event.metrics["perplexity"] == pytest.approx(
+            math.exp(event.metrics["loss"]), abs=1e-6, rel=0
+        )
+        assert event.metrics["eval_tokens"] == 40.0
+        assert event.metrics["num_chunks"] == 5.0
+        events.append(event)
+    return events
+
+
+@pytest.mark.torch
+def test_cli_eval_run_orders_checkpoints_and_preserves_recorded_budget(
+    tmp_path: Path, epigen_tiny_model: Path
+) -> None:
+    recipe = yaml.safe_load((ROOT / "recipes/epigen_smoke.yaml").read_text())
+    for slot in ("source", "learner"):
+        recipe[slot]["params"].update(model=str(epigen_tiny_model), device="cpu")
+    recipe["source"]["params"]["max_new_tokens"] = 8
+    recipe["optimizer"]["params"]["batch_size"] = 2
+    recipe["loop"].update(checkpoint_every=2, probe_steps=1)
+    recipe["budget"] = {"max_steps": 4}
+    search_config = tmp_path / "search.yaml"
+    search_config.write_text(yaml.safe_dump(recipe), encoding="utf-8")
+    run = tmp_path / "run"
+    search = _eval_cli(["search", str(search_config), "--out", str(run)])
+    assert search.returncode == 0, search.stdout + search.stderr
+    checkpoints = [run / "checkpoints" / f"step_{step:06d}" for step in (2, 4)]
+    assert all((checkpoint / "state.json").is_file() for checkpoint in checkpoints)
+    states = [_strict_json(checkpoint / "state.json") for checkpoint in checkpoints]
+    # Reverse directory insertion order: evaluation must sort completed steps.
+    moved = checkpoints[0].with_name("reorder.tmp")
+    checkpoints[0].rename(moved)
+    moved.rename(checkpoints[0])
+    before = _run_files(run)
+    config = _write_local_eval_config(tmp_path, epigen_tiny_model)
+    output = tmp_path / "eval_out.jsonl"
+    result = _eval_cli(
+        ["eval", str(run), "--config", str(config), "--out", str(output)]
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    events = _read_eval_events(output)
+    assert [event.step for event in events] == [2, 4]
+    for event, state in zip(events, states, strict=True):
+        budget = state["budget"]
+        assert event.step == state["completed_steps"]
+        assert event.cumulative_flops == (
+            budget["source_gen_flops"]
+            + budget["source_train_flops"]
+            + budget["learner_flops"]
+        )
+        assert event.wall_clock_seconds == budget["wall_clock_seconds"]
+    assert _run_files(run) == before
+
+
+@pytest.mark.torch
+def test_cli_eval_standalone_pretrained_matches_litl_snapshot(
+    tmp_path: Path, epigen_tiny_model: Path
+) -> None:
+    from litl.learners.hf import HFLearner, HFLearnerConfig
+
+    snapshot = HFLearner(HFLearnerConfig(model=str(epigen_tiny_model))).snapshot(
+        tmp_path / "snapshot"
+    )
+    config = _write_local_eval_config(tmp_path, epigen_tiny_model)
+    before_model = _run_files(epigen_tiny_model)
+    before_snapshot = _run_files(snapshot.path)
+    results = []
+    for name, checkpoint in (
+        ("single", epigen_tiny_model),
+        ("snapshot", snapshot.path),
+    ):
+        output = tmp_path / f"{name}_eval.jsonl"
+        result = _eval_cli(
+            ["eval", str(checkpoint), "--config", str(config), "--out", str(output)]
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        events = _read_eval_events(output)
+        assert len(events) == 1
+        results.append(events[0])
+    for key in ("loss", "perplexity", "eval_tokens", "num_chunks"):
+        assert results[0].metrics[key] == pytest.approx(
+            results[1].metrics[key], abs=1e-6, rel=0
+        )
+    assert _run_files(epigen_tiny_model) == before_model
+    assert _run_files(snapshot.path) == before_snapshot

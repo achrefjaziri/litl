@@ -1,4 +1,4 @@
-"""Lightweight argparse entry point; runtime dependencies load only for search."""
+"""Lightweight argparse entry point; runtime dependencies load after parsing."""
 
 from __future__ import annotations
 
@@ -154,10 +154,171 @@ def _search(args: argparse.Namespace, registry: PluginRegistry) -> int:
     return 0
 
 
+def _eval_targets(target: Path) -> list[tuple[Path, int, float | None, float]]:
+    """Resolve completed checkpoints and their recorded training budgets."""
+    import math
+
+    from litl.core.errors import RecipeValidationError
+
+    if not target.is_dir():
+        raise FileNotFoundError(f"Evaluation target is not a directory: {target}")
+    if (target / "checkpoints").is_dir():
+        candidates = sorted(
+            (
+                path
+                for path in (target / "checkpoints").iterdir()
+                if re.fullmatch(r"step_\d{6,}", path.name)
+                and path.is_dir()
+                and (path / "state.json").is_file()
+            ),
+            key=lambda path: int(path.name.removeprefix("step_")),
+        )
+        if not candidates:
+            raise FileNotFoundError(f"No completed checkpoints in {target}")
+    else:
+        candidates = [target]
+    results: list[tuple[Path, int, float | None, float]] = []
+    for path in candidates:
+        state_path = path / "state.json"
+        if path.name == "hf" and path.parent.name == "learner":
+            state_path = path.parent.parent / "state.json"
+        if not state_path.is_file():
+            results.append((path, 0, None, 0.0))
+            continue
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            if not isinstance(state, dict) or state.get("version") != 2:
+                raise ValueError("requires checkpoint state version 2")
+            step = state.get("completed_steps")
+            if type(step) is not int or step < 0:
+                raise ValueError("completed_steps must be a nonnegative integer")
+            match = re.fullmatch(r"step_(\d{6,})", state_path.parent.name)
+            if match and int(match[1]) != step:
+                raise ValueError("completed_steps disagrees with checkpoint directory")
+            budget = state.get("budget")
+            if not isinstance(budget, dict):
+                raise ValueError("requires a recorded budget mapping")
+            flops: float | None = 0.0
+            for name in ("source_gen_flops", "source_train_flops", "learner_flops"):
+                if name not in budget:
+                    raise ValueError(f"budget is missing {name}")
+                value = budget[name]
+                if value is not None and (
+                    type(value) not in (int, float)
+                    or not math.isfinite(value)
+                    or value < 0
+                ):
+                    raise ValueError(
+                        f"budget {name} must be finite, nonnegative or null"
+                    )
+                flops = None if flops is None or value is None else flops + value
+            seconds = budget.get("wall_clock_seconds")
+            if (
+                not isinstance(seconds, (int, float))
+                or isinstance(seconds, bool)
+                or not math.isfinite(seconds)
+                or seconds < 0
+            ):
+                raise ValueError("budget wall_clock_seconds must be finite/nonnegative")
+            if flops is not None and not math.isfinite(flops):
+                raise ValueError("summed checkpoint FLOPs must be finite")
+            results.append((path, step, flops, float(seconds)))
+        except ValueError as exc:
+            raise RecipeValidationError(
+                f"Invalid checkpoint state {state_path}: {exc}"
+            ) from exc
+    return results
+
+
+def _eval(args: argparse.Namespace, registry: PluginRegistry) -> int:
+    """Validate flat evaluator parameters, then publish post-hoc EvalEvent JSONL."""
+    import math
+    import os
+    import tempfile
+    from dataclasses import asdict
+
+    import yaml
+
+    from litl.core.config import _apply_override, _assert_finite
+    from litl.core.errors import RecipeValidationError
+    from litl.core.interfaces import CheckpointRef, EvalEvent, Evaluator
+    from litl.core.registry import SlotKind
+
+    try:
+        data = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise RecipeValidationError(
+            f"Invalid evaluator YAML at {args.config}: {exc}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise RecipeValidationError("Evaluator config must be a flat parameter mapping")
+    for override in args.overrides:
+        _apply_override(data, override)
+    plugin = registry.get(SlotKind.EVALUATOR, args.type)
+    try:
+        _assert_finite(data, "evaluator")
+        params = plugin.config_schema.model_validate(data)
+        _assert_finite(params, "evaluator")
+    except ValueError as exc:
+        raise RecipeValidationError(f"Invalid evaluator config: {exc}") from exc
+    targets = _eval_targets(args.target)
+    evaluator: Evaluator = _instantiate(plugin, params)
+    stream = sys.stdout
+    temporary: Path | None = None
+    try:
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            stream = tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=args.out.parent,
+                prefix=f".{args.out.name}.",
+                suffix=".tmp",
+                delete=False,
+            )
+            temporary = Path(stream.name)
+        for path, step, flops, seconds in targets:
+            try:
+                metrics = evaluator.evaluate(CheckpointRef(path))
+                if type(metrics) is not dict or any(
+                    type(key) is not str
+                    or type(value) is not float
+                    or not math.isfinite(value)
+                    for key, value in metrics.items()
+                ):
+                    raise ValueError(
+                        "Evaluator metrics must be a finite Python float dict"
+                    )
+            except ValueError as exc:
+                raise RecipeValidationError(f"Cannot evaluate {path}: {exc}") from exc
+            event = EvalEvent(
+                step=step,
+                metrics=metrics,
+                cumulative_flops=flops,
+                wall_clock_seconds=seconds,
+            )
+            stream.write(
+                json.dumps({"event_type": "eval", **asdict(event)}, allow_nan=False)
+                + "\n"
+            )
+            stream.flush()
+        if temporary is not None:
+            os.fsync(stream.fileno())
+            stream.close()
+            os.replace(temporary, args.out)
+    finally:
+        if temporary is not None:
+            try:
+                stream.close()
+            finally:
+                temporary.unlink(missing_ok=True)
+    return 0
+
+
 def main(
     argv: Sequence[str] | None = None, *, registry: PluginRegistry | None = None
 ) -> int:
-    """Parse search arguments and run/resume a validated recipe.
+    """Run/resume a search recipe or evaluate saved checkpoints.
 
     Uses typed plugin parameters (from_config when present, otherwise keyword
     fields) and always attaches built-in JSONL telemetry. --resume accepts a
@@ -209,6 +370,23 @@ def main(
     search.add_argument(
         "--resume", type=Path, help="Checkpoint directory or owning run directory"
     )
+    evaluate = commands.add_parser("eval", help="Evaluate saved learner checkpoints")
+    evaluate.add_argument("target", type=Path, help="Run or checkpoint directory")
+    evaluate.add_argument(
+        "--config", type=Path, required=True, help="Evaluator YAML parameters"
+    )
+    evaluate.add_argument("--type", default="hf_perplexity", help="Evaluator plugin")
+    evaluate.add_argument(
+        "--set",
+        dest="overrides",
+        action="append",
+        default=[],
+        metavar="k=v",
+        help="Override an evaluator parameter (repeatable)",
+    )
+    evaluate.add_argument(
+        "--out", type=Path, help="Atomic JSONL output (default: stdout)"
+    )
     args = parser.parse_args(argv)
     from litl.core.errors import LitlError
     from litl.core.registry import default_registry
@@ -216,6 +394,8 @@ def main(
     if registry is None:
         registry = default_registry
     try:
+        if args.command == "eval":
+            return _eval(args, registry)
         return _search(args, registry)
     except (LitlError, FileNotFoundError) as exc:
         message = " ".join(str(exc).splitlines())

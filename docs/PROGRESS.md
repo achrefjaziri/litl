@@ -163,3 +163,47 @@ Only verified work is complete. Step 0 was verified with `uv sync --all-groups &
   - Ready for Commit 5: FineWeb Evaluator and 4×1-GPU dogfooding. No Evaluator code,
     GPU result, distributed parity, or longer 20–50-step comparison is claimed.
     `git diff --check` passes; no commit created.
+
+
+- [x] Commit 5 — Post-hoc perplexity Evaluator and CLI (Pass B verified on CPU; uncommitted).
+  - Implemented the lazy `hf_perplexity` evaluator, entry point, `litl eval`, and
+    requested docs. Both Pass A files remain byte-identical: evaluator tests
+    SHA-256 `087af5d1fab68cec208e12e37f70f39bd29335da05f3116a3697c882cbd2d1a5`,
+    CLI tests `0263d523a9989e87430732048aad0134bdd73f548104867f9c1fa5b7d4eb9fa3`.
+  - Exact input-token intervals and the unconditional leakage invariant validate
+    before backend loading/output. Local text/JSONL, JSON/NumPy tokens, and lazy
+    streaming FineWeb share cached plain chunks keyed by tokenizer content.
+    Partial chunks retain their valid targets; singleton tails add no targets.
+  - Pretrained and litl snapshot weights use the same isolated FP32 path, without
+    restoring AdamW. Checkpoint files/RNGs are preserved. Atomic EvalEvent JSONL
+    preserves completed-step order and exact recorded training budgets; stdout
+    flushes each event. CLI import/help/syntax errors remain stdlib-only.
+  - All three final gates exited 0:
+    - Torch-free `make check`: **1,199 passed, 275 deselected (28.83s)**. Used
+      `UV_PROJECT_ENVIRONMENT=/tmp/litl-commit2-core-venv` and a separate mypy cache;
+      explicitly confirmed Torch, Transformers, safetensors, and datasets absent.
+    - `uv run --frozen --extra torch env UV_NO_SYNC=1 make check-torch`:
+      **1,462 passed, 12 skipped (632.67s)**. The optional live oracle is covered
+      by the separate gate below.
+    - `LITL_UPSTREAM_EPIGEN_DIR=/tmp/litl-step10-epigen-upstream uv run --frozen
+      --extra torch env UV_NO_SYNC=1 pytest -m upstream`: **12 passed,
+      1,462 deselected (39.09s)**; one upstream dependency deprecation warning.
+      Checkout remains pinned to `473ee8cc8eca16db28e16a4a06f362bfda18dff6`.
+    - Both make gates passed Ruff, formatting (53 files), and strict mypy
+      (45 source/test files). Torch-installed factory typing was corrected at
+      the third-party boundary before the final gates; no test was weakened.
+  - Targeted evaluator/CLI suite: **156 passed (195.66s)**. Fresh-process blockers
+    verify lazy discovery/config and stdlib-only help/errors. Checkpoint formats,
+    micro-batches 1/2/32/None, offsets, short streams, corruption, and read-only
+    RNG/file behavior pass. Standalone/snapshot CLI metrics were exactly equal:
+    loss **4.1669251850673135**, perplexity **64.51676968126968**, 40 input tokens,
+    5 chunks. Numerical acceptance remains absolute 1e-6.
+  - Additional offline checks passed for JSONL/NumPy inputs, partial/singleton
+    tails, cache reuse, malformed arrays, mocked FineWeb arguments/order/closure,
+    stdout events, unknown FLOPs, and atomic output preservation/temporary cleanup
+    after a later checkpoint failure. No live FineWeb or GPU measurement was run.
+  - Logs: `/tmp/litl-commit5-pass-b-core.log`,
+    `/tmp/litl-commit5-pass-b-torch.log`, `/tmp/litl-commit5-pass-b-upstream.log`,
+    `/tmp/litl-commit5-pass-b-targeted.log`, `/tmp/litl-commit5-extra-checks.log`,
+    and `/tmp/litl-commit5-cli-extra-checks.log`. No GPU dogfooding or new
+    distributed/long-run fidelity claim. `git diff --check` passes; no commit.

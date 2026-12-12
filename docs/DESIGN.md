@@ -69,7 +69,7 @@ Configuration, storage, execution, and telemetry APIs live in their named module
 `litl.core` does not load NumPy, PyArrow, Torch, or runtime orchestration modules.
 CLI import, help, and argument-error handling use only the standard library.
 Core interfaces, Pydantic, and the default plugin registry load only after
-successful argument parsing selects search; an explicitly supplied registry
+successful argument parsing selects search or eval; an explicitly supplied registry
 retains the same search behavior.
 
 HF construction keeps backend imports lazy and reports missing local model paths
@@ -270,3 +270,50 @@ Total v1 GPU compute stays under roughly one day on a 4-GPU node while validatin
 **Track C teacher constraint:** Use a local open-weight teacher with a known parameter count `N` and measured generated tokens `D`, so generation FLOPs are `2 * N * D`. Record model identity, revision, and parameter count. Closed API models, if included as supplementary comparisons, must record `flops=None` and must never be plotted on the FLOPs axis; do not treat unknown FLOPs as zero or fabricate a FLOPs-normalized total. Report their quality and wall time separately.
 
 **Leakage invariant:** Held-out perplexity streams start at an explicit `eval_offset`, and startup asserts `eval_offset` is at least `real_train_tokens`. Track C forbids test splits as seeds.
+
+
+### Commit 5 post-hoc perplexity
+
+`hf_perplexity` implements `Evaluator.evaluate(CheckpointRef) -> dict[str, float]`.
+Importing its module, validating its frozen config, and constructing the evaluator
+load no Torch, Transformers, safetensors, or datasets. Evaluation accepts a litl
+`step_XXXXXX` directory, its `learner/hf` snapshot, or an HF `save_pretrained`
+directory. Snapshots load the base architecture/tokenizer from their recorded
+`model` and optional `revision`, then strictly load the saved weights; AdamW is
+not restored. Files and caller RNGs are preserved; only plain chunks are cached.
+
+The default source is streaming `HuggingFaceFW/fineweb`, config `sample-10BT`,
+split `train`, with optional `dataset_revision`. Records retain source order;
+text is encoded with `add_special_tokens=False`, without inserted separators or
+EOS. `local_text` reads UTF-8 lines (removing line terminators) or JSONL `text`
+fields; `local_tokens` reads a JSON integer list or 1D integer `.npy` array.
+Local sources require `dataset_path`; FineWeb does not accept a local path.
+`tokenizer` optionally overrides the checkpoint tokenizer.
+
+Skip exactly `eval_offset` tokens and require exactly `eval_tokens` subsequent
+input tokens (default 1,000,000); short streams fail. Non-overlap is unconditional:
+`eval_offset >= real_train_tokens`, both defaulting to zero, is validated before
+model loading or output creation. Counts refer to this same tokenized stream;
+the check cannot detect undeclared training overlap. Pin dataset revisions and
+use the same tokenizer and source ordering for comparisons.
+
+The slice is cached per evaluator/tokenizer content fingerprint and split into
+non-overlapping chunks of at most `seq_len=512` tokens, retaining the final
+partial chunk. No target crosses a chunk boundary. A singleton tail has no target;
+a slice with no next-token targets fails. `eval_tokens` counts input tokens and
+`num_chunks` includes a partial tail. Loss is the sum of FP32 next-token cross
+entropies accumulated in FP64 divided by the number of unmasked targets;
+`perplexity=exp(loss)`. `eval_micro_batch=32` bounds chunks per forward (`None`
+means all chunks), and only `dtype=float32` is supported. Evaluation uses eval
+mode, no gradients, isolated RNGs, and finally-based model/device-memory cleanup.
+
+`litl eval TARGET --config eval.yaml [--type hf_perplexity] [--set k=v ...]
+[--out eval.jsonl]` validates a flat plugin-parameter YAML before runtime work.
+Runs evaluate completed checkpoints in ascending completed-step order. EvalEvent
+v1 records use the checkpoint's completed step, summed nullable budget FLOPs,
+and recorded wall time, without adding evaluation work. A standalone checkpoint
+without run state reports step 0, unknown FLOPs, and 0.0 seconds. A learner snapshot
+inside a completed step inherits that step's state. File output is flushed to a
+temporary sibling and atomically replaced only after all evaluations succeed;
+stdout flushes each record as it completes. CLI help and syntax errors remain
+stdlib-only. No GPU dogfooding or new upstream fidelity claim is included.
