@@ -43,7 +43,8 @@ completion tokens; long prompt processing is not yet included in its estimate.
 
 `0.0` means known zero work, such as a skipped generator update. `None` means
 unknown work and becomes JSON `null`; any unknown slot makes total FLOPs unknown.
-A FLOPs budget rejects unknown compute. Steps, generated tokens, learner updates,
+Cache hits retain cached FLOPs as logical work for comparable budgets; they do
+not measure physical compute performed on the hit. A FLOPs budget rejects unknown compute. Steps, generated tokens, learner updates,
 and elapsed seconds are tracked separately.
 
 ## Offline CPU smoke
@@ -69,10 +70,13 @@ uv run --extra torch litl search recipes/epigen_smoke.yaml --out /tmp/litl-smoke
 ```
 
 `recipes/epigen_smoke.yaml` links to `examples/epigen_smoke.yaml`; either path
-works. Use a fresh output directory for each new run. Expect four JSONL step
+works. A fresh run accepts a missing or empty output directory. Existing files
+and nonempty directories are rejected before model construction or writes; choose
+a new `--out` or use `--resume`. Expect four JSONL step
 events, eight generated examples and logged samples, and committed checkpoints
-at steps 2 and 4. The CPU smoke target is under 30 seconds after dependencies
-are installed. The CLI currently has no success summary; inspect
+at steps 2 and 4. Tests require summed four-step execution below 15 seconds and use a
+180-second subprocess guard to accommodate startup variability. The CLI currently
+has no success summary; inspect
 `manifest.json`, `events.jsonl`, `samples.parquet`, and `checkpoints/` in `--out`.
 
 To exercise resume manually, first run into a fresh output directory with
@@ -87,12 +91,28 @@ evaluation loss drops and reports training-loss AUC separately. The initial empt
 replay buffer gives zero reward. Upstream current-plus-replay reward fidelity and
 the GPU health gate remain unverified; this run establishes CPU integration.
 
+## HF configuration
+
+Trainable `hf` source and learner slots accept only `dtype: float32`; 16-bit
+master weights are unsupported. `optimizer.params.batch_size` controls generation
+size, and `loop.probe_steps` controls learner updates. The removed fields
+`loop.batch_size` and `learner.params.inner_steps` are rejected. Direct Python
+calls to `probe()` and `train_step()` require an explicit positive integer `steps`.
+
+`learner.params.eval_micro_batch` defaults to 32 rows per evaluation forward.
+Set it to another positive integer, or YAML `null` to evaluate in one batch.
+Evaluation preserves token weighting, example order, and logical FLOPs across
+chunks. Failed hooks restore their pre-hook weights and clear stray gradients;
+`train_step()` keeps successful earlier updates, while `probe()` rolls back all
+updates. Plugin discovery and source snapshot validation publish state only on
+success, and REINFORCE rejects duplicate replay IDs.
+
 ## Checks
 
 ```bash
-uv sync --all-groups --extra torch
+uv sync --frozen --all-groups
 make check
-uv run --extra torch pytest tests/smoke/test_cpu_smoke.py -v
+uv run --frozen --extra torch env UV_NO_SYNC=1 make check-torch
 ```
 
 The core-only CI job checks lint and strict types over all files, then runs tests
@@ -100,5 +120,6 @@ that do not require HF execution. The opt-in Torch job (`workflow_dispatch` with
 `run_torch_tests=true`) runs the full suite, including offline smoke,
 frozen-generator weights, and bit-exact resume checks.
 
-See [DESIGN](docs/DESIGN.md), [LADDER](docs/LADDER.md), and
+See [FIDELITY](docs/FIDELITY.md) for planned upstream parity and deliberate
+framework deviations. See [DESIGN](docs/DESIGN.md), [LADDER](docs/LADDER.md), and
 [PROGRESS](docs/PROGRESS.md) for invariants, scope, and verification evidence.

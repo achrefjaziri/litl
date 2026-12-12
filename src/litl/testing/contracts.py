@@ -769,14 +769,14 @@ class OptimizerContractTests:
         _assert_schema(optimizer)
 
     def _ask_tell(
-        self, optimizer: Optimizer
+        self, optimizer: Optimizer, *, step: int = 0
     ) -> tuple[GenerationSpec, UpdateDirective | None]:
         spec = optimizer.ask(self.make_loop_context())
         assert isinstance(spec, GenerationSpec)
         assert isinstance(spec.id, str) and spec.id
         assert type(spec.n) is int and spec.n > 0
         _assert_plain(spec)
-        ids = tuple(f"contract-example-{i}" for i in range(spec.n))
+        ids = tuple(f"contract-example-{step}-{i}" for i in range(spec.n))
         directive = optimizer.tell(spec, ids, self.make_signal_result())
         assert directive is None or isinstance(directive, UpdateDirective)
         if directive is not None:
@@ -797,14 +797,14 @@ class OptimizerContractTests:
     def test_optimizer_state_round_trip(self) -> None:
         """Assert restored control state reproduces the next ask/tell transition."""
         optimizer = self.make_optimizer()
-        self._ask_tell(optimizer)
+        self._ask_tell(optimizer, step=0)
         state = deepcopy(optimizer.state_dict())
         _assert_persistable(state)
-        expected = deepcopy(self._ask_tell(optimizer))
-        self._ask_tell(optimizer)
+        expected = deepcopy(self._ask_tell(optimizer, step=1))
+        self._ask_tell(optimizer, step=2)
         optimizer.load_state_dict(deepcopy(state))
         _assert_equal(optimizer.state_dict(), state)
-        _assert_equal(self._ask_tell(optimizer), expected)
+        _assert_equal(self._ask_tell(optimizer, step=1), expected)
 
 
 class ObserverContractTests:

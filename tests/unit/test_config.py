@@ -136,7 +136,7 @@ def recipe_data() -> dict[str, Any]:
     return {
         "name": "test-recipe",
         "version": "1",
-        "loop": {"batch_size": 4},
+        "loop": {},
         "budget": {"max_steps": 5},
         "source": {
             "type": "source",
@@ -189,7 +189,7 @@ def test_models_forbid_extra_fields_and_are_frozen(
     model = getattr(config, model_name)
     data = {
         "RecipeConfig": recipe_data,
-        "LoopConfig": {"batch_size": 4},
+        "LoopConfig": {},
         "BudgetConfig": {"max_steps": 5},
         "SlotConfig": {"type": "source"},
     }[model_name]
@@ -213,9 +213,8 @@ def test_model_defaults_and_independent_mutable_defaults(
     recipe_data: dict[str, Any],
 ) -> None:
     config = _config()
-    loop = config.LoopConfig(batch_size=4)
+    loop = config.LoopConfig()
     assert loop.model_dump() == {
-        "batch_size": 4,
         "probe_steps": 1,
         "probe_mode": ProbeMode.STATEFUL,
         "checkpoint_every": 50,
@@ -244,6 +243,15 @@ def test_model_defaults_and_independent_mutable_defaults(
     assert second.observers == []
 
 
+def test_loop_rejects_removed_batch_size() -> None:
+    with pytest.raises(ValidationError) as caught:
+        _config().LoopConfig.model_validate({"batch_size": 2})
+    assert any(
+        error["loc"] == ("batch_size",) and error["type"] == "extra_forbidden"
+        for error in caught.value.errors()
+    )
+
+
 @pytest.mark.parametrize(
     "field", ["name", "loop", "budget", "source", "learner", "signal", "optimizer"]
 )
@@ -261,20 +269,19 @@ def test_recipe_requires_each_mandatory_field(
 
 
 @pytest.mark.parametrize(
-    "field", ["batch_size", "probe_steps", "checkpoint_every", "sample_log_every"]
+    "field", ["probe_steps", "checkpoint_every", "sample_log_every"]
 )
 @pytest.mark.parametrize("value", [0, -1])
 def test_loop_rejects_nonpositive_intervals(field: str, value: int) -> None:
     config = _config()
     with pytest.raises(ValidationError):
-        config.LoopConfig.model_validate({"batch_size": 4, field: value})
+        config.LoopConfig.model_validate({field: value})
 
 
 def test_loop_accepts_positive_intervals_and_optional_sample_logging() -> None:
     config = _config()
     for sample_log_every in (None, 1):
         loop = config.LoopConfig(
-            batch_size=1,
             probe_steps=1,
             checkpoint_every=1,
             sample_log_every=sample_log_every,
@@ -283,7 +290,7 @@ def test_loop_accepts_positive_intervals_and_optional_sample_logging() -> None:
         assert loop.sample_log_every == sample_log_every
         assert loop.seed == 0
     with pytest.raises(ValidationError):
-        config.LoopConfig.model_validate({})
+        config.LoopConfig.model_validate({"batch_size": 1})
     with pytest.raises(ValidationError):
         config.SlotConfig.model_validate({})
 
@@ -607,7 +614,6 @@ def test_canonical_hash_is_deterministic_for_yaml_and_nested_dict_key_order(
     [
         (("name",), "renamed"),
         (("version",), "2"),
-        (("loop", "batch_size"), 8),
         (("loop", "probe_steps"), 2),
         (("loop", "checkpoint_every"), 5),
         (("loop", "sample_log_every"), 1),
@@ -751,7 +757,7 @@ def test_load_recipe_rejects_nonmapping_yaml_roots(
         "observers.2.params.flush=false",
         "observers.99.params.flush=false",
         "loop.seed=not-an-integer",
-        "loop.batch_size=0",
+        "loop.probe_steps=0",
         "loop.unknown=7",
         "budget.max_steps=0",
         "budget.max_steps=[]",
@@ -1015,11 +1021,9 @@ def test_loop_probe_mode_is_typed_serialized_and_overridable(
 ) -> None:
     config = _config()
     assert get_type_hints(config.LoopConfig).get("probe_mode") is ProbeMode
-    default = config.LoopConfig(batch_size=2)
+    default = config.LoopConfig()
     assert default.probe_mode is ProbeMode.STATEFUL
-    parsed = config.LoopConfig.model_validate(
-        {"batch_size": 2, "probe_mode": mode.value}
-    )
+    parsed = config.LoopConfig.model_validate({"probe_mode": mode.value})
     assert parsed.probe_mode is mode
     assert parsed.model_dump(mode="json")["probe_mode"] == mode.value
     loaded = config.load_recipe(
@@ -1034,7 +1038,7 @@ def test_loop_probe_mode_is_typed_serialized_and_overridable(
 @pytest.mark.parametrize("value", [None, "other", "STATEFUL", True, 1, []])
 def test_loop_rejects_invalid_probe_mode(value: Any) -> None:
     with pytest.raises(ValidationError) as caught:
-        _config().LoopConfig.model_validate({"batch_size": 2, "probe_mode": value})
+        _config().LoopConfig.model_validate({"probe_mode": value})
     # Reject the value as an enum, not because the new field is still missing.
     assert caught.value.errors()[0]["loc"] == ("probe_mode",)
     assert caught.value.errors()[0]["type"] != "extra_forbidden"

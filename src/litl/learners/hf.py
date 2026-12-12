@@ -113,19 +113,29 @@ class TorchProbeHook(Protocol):
 class HFLearnerConfig(BaseModel):
     """Frozen causal LM and AdamW settings, with CPU float32 defaults.
 
-    Explicit steps override inner_steps for both probe() and train_step().
-    The operation selects rollback or persistent training, not a model setting.
+    Both update verbs require explicit steps. eval_micro_batch bounds evaluation
+    rows per forward; None disables chunking. Trainable master weights are FP32.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     model: str = Field(min_length=1)
-    dtype: Literal["float32", "float16", "bfloat16"] = "float32"
+    dtype: Literal["float32"] = "float32"
     device: str = "cpu"
     lr: float = Field(default=1e-4, gt=0)
     weight_decay: float = Field(default=0.0, ge=0)
     max_grad_norm: float = Field(default=1.0, gt=0)
-    inner_steps: int = Field(default=1, gt=0, strict=True)
+    eval_micro_batch: int | None = Field(default=32, gt=0, strict=True)
+
+    @field_validator("dtype", mode="before")
+    @classmethod
+    def validate_dtype(cls, value: Any) -> Any:
+        """Explain why reduced-precision trainable weights are unsupported."""
+        if value in ("float16", "bfloat16"):
+            raise ValueError(
+                "16-bit trainable master weights are unsupported; use float32"
+            )
+        return value
 
     @field_validator("model", "device")
     @classmethod
@@ -344,19 +354,20 @@ class HFLearner:
         logits = targets = valid = loss = None
         try:
             logits = self._model(
-                input_ids=ids,
-                attention_mask=attention,
+                input_ids=ids[:, :-1],
+                attention_mask=attention[:, :-1],
                 use_cache=False,
             ).logits
             valid = attention[:, :-1].bool() & attention[:, 1:].bool()
-            targets = ids[:, 1:][valid]
+            targets = ids[:, 1:].masked_fill(~valid, -100)
             loss = (
                 cross_entropy(
-                    logits[:, :-1][valid].float(),
-                    targets,
+                    logits.reshape(-1, logits.size(-1)),
+                    targets.reshape(-1),
+                    ignore_index=-100,
                     reduction="sum",
                 )
-                / targets.numel()
+                / valid.sum()
             )
             if not bool(torch.isfinite(loss)):
                 raise ValueError(
@@ -373,34 +384,46 @@ class HFLearner:
         modes: tuple[tuple[Module, bool], ...] = tuple(
             (m, m.training) for m in self._model.modules()
         )
-        ids = attention = logits = valid = token_losses = counts = per_example = None
-        loss = None
+        ids = attention = logits = valid = targets = token_losses = counts = sums = None
+        per_example: list[float] = []
+        loss_sum, target_count = 0.0, 0
+        chunk_size = self._config.eval_micro_batch or len(rows)
         try:
             self._model.eval()
             with torch.no_grad():
-                ids, attention = self._batch_inputs(rows)
-                logits = self._model(
-                    input_ids=ids,
-                    attention_mask=attention,
-                    use_cache=False,
-                ).logits
-                valid = attention[:, :-1].bool() & attention[:, 1:].bool()
-                token_losses = torch.zeros_like(ids[:, 1:], dtype=torch.float32)
-                token_losses[valid] = cross_entropy(
-                    logits[:, :-1][valid].float(),
-                    ids[:, 1:][valid],
-                    reduction="none",
-                )
-                counts = valid.sum(dim=1)
-                per_example = token_losses.sum(dim=1) / counts
-                loss = token_losses.sum() / counts.sum()
-                if not bool(torch.isfinite(loss)):
-                    raise ValueError(
-                        "Non-finite HFLearner loss; check model logits and tokens"
+                for start in range(0, len(rows), chunk_size):
+                    ids, attention = self._batch_inputs(
+                        rows[start : start + chunk_size]
                     )
+                    logits = self._model(
+                        input_ids=ids[:, :-1],
+                        attention_mask=attention[:, :-1],
+                        use_cache=False,
+                    ).logits
+                    valid = attention[:, :-1].bool() & attention[:, 1:].bool()
+                    targets = ids[:, 1:].masked_fill(~valid, -100)
+                    token_losses = cross_entropy(
+                        logits.reshape(-1, logits.size(-1)),
+                        targets.reshape(-1),
+                        ignore_index=-100,
+                        reduction="none",
+                    ).reshape_as(targets)
+                    counts = valid.sum(dim=1)
+                    # Keep reductions stable across different padded chunk widths.
+                    sums = token_losses.sum(dim=1, dtype=torch.float64)
+                    if not bool(torch.isfinite(sums).all()):
+                        raise ValueError(
+                            "Non-finite HFLearner loss; check model logits and tokens"
+                        )
+                    per_example.extend(float(value) for value in sums / counts)
+                    loss_sum += float(sums.sum())
+                    target_count += int(counts.sum())
+                    # Free this chunk's logits before allocating the next forward.
+                    ids = attention = logits = valid = targets = None
+                    token_losses = counts = sums = None
                 return EvalResult(
-                    loss=float(loss),
-                    per_example_losses=tuple(float(value) for value in per_example),
+                    loss=loss_sum / target_count,
+                    per_example_losses=tuple(per_example),
                     flops=estimate_forward_flops(
                         self._num_params, self._token_count(rows)
                     ),
@@ -408,7 +431,7 @@ class HFLearner:
         finally:
             for module, training in modes:
                 module.training = training
-            del ids, attention, logits, valid, token_losses, counts, per_example, loss
+            del ids, attention, logits, valid, targets, token_losses, counts, sums
 
     def evaluate(self, examples: tuple[Example, ...]) -> EvalResult:
         """Measure token-weighted causal loss without mutating training state or RNG.
@@ -513,7 +536,11 @@ class HFLearner:
                     )
                 loads_plain(dumps_plain(result))
                 return result
-        except Exception as error:
+        except BaseException as error:
+            with torch.no_grad():
+                for parameter, weight in zip(self._parameters, weights, strict=True):
+                    parameter.copy_(weight)
+                    parameter.grad = None
             # A user callback's traceback must not keep its context/graphs alive.
             traceback.clear_frames(error.__traceback__)
             raise
@@ -526,7 +553,7 @@ class HFLearner:
         *,
         eval_batches: dict[str, tuple[Example, ...]],
         request: ArtifactRequest,
-        steps: int | None = None,
+        steps: int,
         seed: int,
     ) -> ProbeArtifacts:
         """Temporarily train and measure, restoring all learner state on every exit.
@@ -535,7 +562,7 @@ class HFLearner:
             examples: Training batch, with stored tokens preferred over text.
             eval_batches: Named batches for requested pre/post evaluation.
             request: Measurement flags and read-only HookSpec callbacks.
-            steps: Positive update count; None uses config.inner_steps.
+            steps: Required positive integer update count.
             seed: Nonnegative 64-bit seed for probe-local randomness.
 
         Returns:
@@ -576,7 +603,7 @@ class HFLearner:
         *,
         eval_batches: dict[str, tuple[Example, ...]],
         request: ArtifactRequest,
-        steps: int | None = None,
+        steps: int,
         seed: int,
     ) -> ProbeArtifacts:
         """Persist updates without cloning full model or AdamW state.
@@ -604,12 +631,12 @@ class HFLearner:
         *,
         eval_batches: dict[str, tuple[Example, ...]],
         request: ArtifactRequest,
-        steps: int | None,
+        steps: int,
         seed: int,
     ) -> ProbeArtifacts:
         import torch
 
-        updates = self._config.inner_steps if steps is None else steps
+        updates = steps
         if type(updates) is not int or updates <= 0:
             raise ValueError("Probe steps must be a positive integer")
         if type(seed) is not int or not 0 <= seed < 2**64:

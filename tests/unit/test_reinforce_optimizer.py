@@ -650,7 +650,7 @@ class _Observer:
 def _recipe(steps: int) -> RecipeConfig:
     return RecipeConfig(
         name="reinforce-integration",
-        loop=LoopConfig(batch_size=2, seed=17, checkpoint_every=1),
+        loop=LoopConfig.model_validate({"seed": 17, "checkpoint_every": 1}),
         budget=BudgetConfig(max_steps=steps),
         source=SlotConfig(type="reinforce-test-source"),
         learner=SlotConfig(type="reinforce-test-learner"),
@@ -742,3 +742,31 @@ def test_three_step_driver_resolves_buffer_updates_and_resumes_bit_exactly(
     assert restored.driver.budget.state_dict() == full.driver.budget.state_dict()
     assert restored.driver.trajectory_key == full.driver.trajectory_key
     assert restored.driver.source_trajectory_key == full.driver.source_trajectory_key
+
+
+@pytest.mark.parametrize("ids", [("new", "new"), ("new", "existing")])
+@pytest.mark.parametrize("frozengen", [False, True])
+def test_duplicate_tell_ids_rejected_atomically(
+    ids: tuple[str, ...], frozengen: bool
+) -> None:
+    optimizer = _optimizer(frozengen=frozengen)
+    _tell(optimizer, 0, 4.0, ("existing",))
+    before = deepcopy(optimizer.state_dict())
+    try:
+        with pytest.raises(ValueError, match="(?i)(duplicate|already|unique)"):
+            _tell(optimizer, 1, 10.0, ids)
+    finally:
+        assert optimizer.state_dict() == before
+
+
+def test_duplicate_snapshot_buffer_ids_rejected_atomically() -> None:
+    optimizer = _optimizer()
+    _tell(optimizer, 0, 4.0, ("existing",))
+    before = deepcopy(optimizer.state_dict())
+    try:
+        with pytest.raises(ValueError, match="(?i)(duplicate|unique)"):
+            optimizer.load_state_dict(
+                before | {"baseline": 99.0, "buffer_ids": ["duplicate", "duplicate"]}
+            )
+    finally:
+        assert optimizer.state_dict() == before

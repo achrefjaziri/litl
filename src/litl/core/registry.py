@@ -72,19 +72,31 @@ class PluginRegistry:
         plugins[name] = cls
 
     def load_entrypoints(self, kind: SlotKind | None = None) -> None:
-        """Load a slot, or all slots when kind is None; mark each only on success.
+        """Stage each slot atomically; publish and mark it only on full success.
 
         Raises:
             PluginConflictError: An entry point collides with a registered name.
             ImportError: A plugin cannot import; other entry-point failures also
-                propagate. Registrations completed before a failure are not undone.
+                propagate. A failed group retains its prior registrations and
+                stays unloaded, allowing retry after the broken entry is repaired.
         """
         kinds = (kind,) if kind is not None else tuple(SlotKind)
         for slot in kinds:
             if slot in self._loaded:
                 continue
+            staged = dict(self._plugins[slot])
             for ep in metadata.entry_points(group=slot.entrypoint_group):
-                self.register(slot, ep.name, ep.load(), override=False)
+                cls = ep.load()
+                if not ep.name.strip():
+                    raise ValueError("Plugin name must not be empty or whitespace-only")
+                if ep.name in staged:
+                    existing = staged[ep.name]
+                    raise PluginConflictError(
+                        f"Plugin {ep.name!r} for slot {slot.value!r} is already "
+                        f"registered as {existing.__module__}.{existing.__qualname__}"
+                    )
+                staged[ep.name] = cls
+            self._plugins[slot] = staged
             self._loaded.add(slot)
 
     def get(self, kind: SlotKind, name: str) -> type[Any]:

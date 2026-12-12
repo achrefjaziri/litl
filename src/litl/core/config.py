@@ -101,12 +101,13 @@ class BudgetConfig(BaseModel):
 
 
 class LoopConfig(BaseModel):
-    """Frozen loop scheduling with positive batch/probe/interval counts.
+    """Frozen loop scheduling with positive probe/interval counts.
 
     Steps are zero-based; intervals trigger on completed steps (step + 1).
     sample_log_every=None disables sample logging. seed anchors per-step seeds.
     probe_mode selects train_step (STATEFUL, the default) or probe (STATELESS)
     and participates in recipe hashes and resume compatibility.
+    Generation batch size belongs to the optimizer's configuration.
 
     Raises:
         pydantic.ValidationError: A count is nonpositive or fields are invalid.
@@ -114,7 +115,6 @@ class LoopConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    batch_size: int = Field(gt=0)
     probe_steps: int = Field(default=1, gt=0)
     probe_mode: ProbeMode = ProbeMode.STATEFUL
     checkpoint_every: int = Field(default=50, gt=0)

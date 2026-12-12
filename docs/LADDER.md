@@ -2,13 +2,42 @@
 
 Authoritative Step 0–21 implementation sequence. Each step is scoped separately; Step 0 does not authorize implementation of later steps. See `DESIGN.md` for locked invariants and `PROGRESS.md` for verified status.
 
+## Current API amendments (supersede historical prompts below)
+
+Steps 8–11 retain their original prompts as history. Their older
+`litl.plugins.*`, `hf_causal_lm`, `hf_stateful`, and learner-mode references are
+superseded by `litl.sources.hf`, `litl.learners.hf`, the `hf` entry points, and
+explicit `evaluate`/`probe`/`train_step` verbs selected by `loop.probe_mode`.
+The Step 3 signal statefulness check uses `loop.probe_mode`, not learner metadata.
+
+Commit 1 / Phase 0 removes `loop.batch_size` and `learner.params.inner_steps`:
+`optimizer.params.batch_size` owns generation size and `loop.probe_steps` supplies
+required positive `steps` to the learner. Trainable HF weights are float32 only;
+`eval_micro_batch=32` bounds evaluation rows per forward (`None` disables it).
+Causal loss omits the unused final input position. Failed hooks restore pre-hook
+parameters even during `train_step()`. Fresh `--out` paths must be missing or
+empty; registry discovery and rejected source snapshots are atomic, and replay
+IDs must be unique. Cache hits retain logical FLOPs accounting.
+
+The current smoke recipe is `examples/epigen_smoke.yaml`, also exposed through
+`recipes/epigen_smoke.yaml`, and tested in `tests/smoke/test_cpu_smoke.py`.
+Step 11.5 supersedes startup timing claims below: subprocesses have a 180-second
+guard, while summed four-step work must be finite, nonnegative, and below 15s.
+`make check` runs `pytest -m "not torch"`; `make check-torch` runs the full suite.
+Both keep lint, formatting, and strict typing gates.
+
+The Step 10/11 signal currently implements the documented smoke loss-drop sum;
+it does not establish upstream EpiGen reward fidelity. The algorithm changes
+listed in [FIDELITY](FIDELITY.md) are planned for Commits 2–4. This Phase 0 work
+does not implement Step 12 or authorize 124M recipes or the fidelity/GPU gates.
+
 ## 3. AI-Assisted Engineering Workflow
 
 Every step below is **one prompt, one diff review, one git commit**.
 
 - **Universal mechanical gate (`make check`):**
 ```bash
-uv run ruff check . && uv run ruff format --check . && uv run mypy --strict src tests && uv run pytest
+uv run ruff check . && uv run ruff format --check . && uv run mypy --strict src tests && uv run pytest -m "not torch"
 
 ```
 

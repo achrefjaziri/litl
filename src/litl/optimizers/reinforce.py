@@ -125,7 +125,8 @@ class ReinforceOptimizer:
         buffer size after appending the generated IDs, each as a plain float.
 
         Raises:
-            ValueError: IDs are empty/invalid, or reward/derived values are nonfinite.
+            ValueError: IDs are empty, invalid, duplicated, or already in replay;
+                reward/derived values are nonfinite.
         """
         if (
             type(generated_ids) is not tuple
@@ -133,6 +134,10 @@ class ReinforceOptimizer:
             or any(type(item) is not str or not item.strip() for item in generated_ids)
         ):
             raise ValueError("generated_ids must be a nonempty tuple of nonblank IDs")
+        if len(set(generated_ids)) != len(generated_ids):
+            raise ValueError("generated_ids must be unique; duplicate IDs received")
+        if set(generated_ids).intersection(self._buffer):
+            raise ValueError("generated_ids contains IDs already in the replay buffer")
         reward = _finite_float(signal.value, "Signal reward")
         old_baseline = self._baseline
         advantage = _finite_float(reward - old_baseline, "Advantage")
@@ -185,6 +190,8 @@ class ReinforceOptimizer:
             type(item) is not str or not item.strip() for item in ids
         ):
             raise ValueError("State buffer_ids must be a list of nonblank string IDs")
+        if len(set(ids)) != len(ids):
+            raise ValueError("State buffer_ids must be unique; duplicate IDs received")
         capacity = 0 if self._config.nobuffer else self._config.buffer_size
         if len(ids) > capacity:
             raise ValueError("State buffer_ids exceeds configured replay capacity")

@@ -62,7 +62,9 @@ def test_smoke_recipe_validates_real_slots_and_bounded_cpu_settings() -> None:
         assert slot.params["device"] == "cpu"
         assert slot.params["dtype"] == "float32"
     optimizer = recipe.optimizer.params
-    assert optimizer["batch_size"] == recipe.loop.batch_size
+    assert optimizer["batch_size"] == 2
+    assert "batch_size" not in recipe.loop.model_dump()
+    assert "inner_steps" not in recipe.learner.params
     assert optimizer["buffer_size"] > 0 and optimizer["buffer_sample_size"] > 0
     assert optimizer["frozengen"] is False and optimizer["nobuffer"] is False
     sampling = recipe.source.params["sampling_params"]
@@ -388,7 +390,9 @@ def _assert_artifacts(
     assert interval is not None
     expected_steps = [step for step in range(4) if (step + 1) % interval == 0]
     assert [row["step"] for row in samples] == [
-        step for step in expected_steps for _ in range(recipe.loop.batch_size)
+        step
+        for step in expected_steps
+        for _ in range(recipe.optimizer.params["batch_size"])
     ]
     for sample in samples:
         example = store.get_by_ids((sample["example_id"],))[0]

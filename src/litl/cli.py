@@ -66,6 +66,12 @@ def _search(args: argparse.Namespace, registry: PluginRegistry) -> int:
         if checkpoint is not None
         else Path("runs") / uuid4().hex
     )
+    if checkpoint is None and run_dir.exists():
+        if not run_dir.is_dir() or any(run_dir.iterdir()):
+            raise RecipeValidationError(
+                f"Output path {str(run_dir)!r} must be a missing or empty directory; "
+                "choose a new --out directory or pass --resume"
+            )
     source: Source = _instantiate(
         registry.get(SlotKind.SOURCE, recipe.source.type), validated.source_params
     )
@@ -166,6 +172,8 @@ def main(
     store shards (including a different --out), and conflicting future step_*
     checkpoints before creating output or rewinding telemetry.
 
+    Fresh --out paths must be missing or empty directories; reject existing data
+    before constructing slots or writing files.
     manifest.json is immutable after initial creation. Continuations append
     resumed_from, canonical_hash, budget, and git state to resume_history.jsonl
     and pass the original manifest to observers.

@@ -1,6 +1,26 @@
 # Step 9 review decisions and deferred work
 
-## Current decisions
+## Current guidance (supersedes the historical Step 9 decisions below)
+
+Step 9.5 introduced explicit `evaluate`, `probe`, and `train_step` verbs. Only
+`probe()` keeps a full rollback copy; `train_step()` retains successful updates.
+Phase 0 restores hook-local parameter snapshots and clears stray gradients when
+a hook fails, including during persistent training. Earlier successful inner
+updates remain intact in `train_step()`; a failed `probe()` rolls back everything.
+
+Trainable HF weights are float32 only. Evaluation defaults to chunks of 32 rows
+(`eval_micro_batch=None` disables chunking), with shifted causal forwards and no
+boolean-indexed logits copy. `loop.probe_steps` supplies required explicit
+`steps`; `inner_steps` and `loop.batch_size` are rejected. Generation size belongs
+to the optimizer. Fresh CLI runs require a missing or empty output directory.
+Cached work retains logical FLOPs accounting. See [DESIGN](docs/DESIGN.md) and
+[FIDELITY](docs/FIDELITY.md) for current contracts and pending parity targets.
+
+The large-model rollback-memory and unknown-hook-FLOPs concerns below remain
+open. The Step 10 default extraction is recorded in PROGRESS and FIDELITY; Step 12
+paired fidelity and GPU health gates remain pending.
+
+## Historical Step 9 decisions (superseded where noted above)
 
 - Keep full rollback in both learner modes. Weights and AdamW are copied once
   per `probe()`, before its inner-update loop, and remain resident throughout
@@ -38,7 +58,7 @@ applies to any Track C geometric rows using these hooks.
 Step 10 still requires the pinned EpiGen default extraction specified in
 `docs/LADDER.md`; this review does not implement that step.
 
-## Verification
+## Historical verification (Step 9 only)
 
 `make check && uv run pytest tests/unit/test_hf_learner.py -v` passed Ruff,
 strict mypy, all 870 tests, and all 87 unchanged learner tests. Additional offline

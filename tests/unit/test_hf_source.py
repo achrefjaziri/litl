@@ -328,6 +328,7 @@ class SchemaOnlyPlugin:
         raise AssertionError("validate_recipe must never instantiate a plugin")
 
 
+@pytest.mark.torch
 def test_validate_recipe_does_not_construct_source_or_load_weights(
     hf_module: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -352,7 +353,7 @@ def test_validate_recipe_does_not_construct_source_or_load_weights(
     recipe = RecipeConfig.model_validate(
         {
             "name": "schema-only",
-            "loop": {"batch_size": 2},
+            "loop": {},
             "budget": {"max_steps": 1},
             "source": {"type": "hf", "params": {"model": "not-downloaded/model"}},
             "learner": {"type": "schema-only"},
@@ -904,7 +905,7 @@ def test_core_stays_lazy_with_installed_hf_entrypoint(
             from litl.core.config import RecipeConfig
             from litl.core.manifest import write_manifest
             recipe = RecipeConfig.model_validate({{
-                "name": "lazy", "loop": {{"batch_size": 1}},
+                "name": "lazy", "loop": {{}},
                 "budget": {{"max_steps": 1}},
                 "source": {{"type": "hf", "params": {{"model": "unused/model"}}}},
                 "learner": {{"type": "unused"}},
@@ -943,3 +944,100 @@ def test_core_stays_lazy_with_installed_hf_entrypoint(
     assert "Unexpected backend import" not in result.stderr
     if action == "cli-help":
         assert "usage:" in result.stdout.lower() and "search" in result.stdout
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_trainable_source_rejects_16_bit_master_weights(
+    hf_module: ModuleType, dtype: str
+) -> None:
+    with pytest.raises(ValidationError) as caught:
+        hf_module.HFSourceConfig(model="offline/local-model", dtype=dtype)
+    message = str(caught.value).lower()
+    assert "trainable" in message and "master" in message
+    assert "16-bit" in message and "float32" in message
+    assert hf_module.HFSourceConfig(model="local", dtype="float32").dtype == "float32"
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "param_groups",
+        "unknown_parameter",
+        "extra_state_key",
+        "missing_state_key",
+        "step_vector",
+        "step_negative",
+        "step_fractional",
+        "step_nan",
+        "step_inf",
+        "exp_avg_shape",
+        "exp_avg_dtype",
+        "exp_avg_nan",
+        "exp_avg_sq_shape",
+        "exp_avg_sq_dtype",
+        "exp_avg_sq_negative",
+    ],
+)
+def test_restore_rejects_invalid_adamw_without_mutating_live_state(
+    source_factory: Callable[..., SourceHarness], tmp_path: Path, corruption: str
+) -> None:
+    torch = _backend("torch")
+    harness = source_factory()
+    source = harness.source
+    batch = source.generate(_spec(), seed=17).examples
+    source.update_weights(WeightUpdate(batch, (1.0, -0.5)))
+    checkpoint = source.snapshot(tmp_path / "saved")
+    # Make the live state different, so a premature weight/optimizer restore is visible.
+    source.update_weights(WeightUpdate(batch, (-0.25, 0.75)))
+    live = source.snapshot(tmp_path / "live")
+    before_weights = _weights(harness.model)
+    before_control = deepcopy(source.state_dict())
+    before_optimizer = torch.load(
+        live.path / "optimizer.pt", map_location="cpu", weights_only=True
+    )
+    state = torch.load(
+        checkpoint.path / "optimizer.pt", map_location="cpu", weights_only=True
+    )
+    entry = next(iter(state["state"].values()))
+    if corruption == "param_groups":
+        state["param_groups"][0]["lr"] *= 2
+    elif corruption == "unknown_parameter":
+        state["state"][max(state["state"]) + 1] = deepcopy(entry)
+    elif corruption == "extra_state_key":
+        entry["unexpected"] = torch.tensor(1.0)
+    elif corruption == "missing_state_key":
+        del entry["exp_avg"]
+    elif corruption.startswith("step_"):
+        entry["step"] = {
+            "step_vector": torch.tensor([1.0]),
+            "step_negative": torch.tensor(-1.0),
+            "step_fractional": torch.tensor(1.5),
+            "step_nan": torch.tensor(float("nan")),
+            "step_inf": torch.tensor(float("inf")),
+        }[corruption]
+    else:
+        moment, invalid = corruption.rsplit("_", 1)
+        if invalid == "shape":
+            entry[moment] = entry[moment].reshape(-1)[:1].clone()
+        elif invalid == "dtype":
+            entry[moment] = entry[moment].double()
+        elif invalid == "nan":
+            entry[moment].fill_(float("nan"))
+        else:
+            assert invalid == "negative"
+            entry[moment].fill_(-1.0)
+    torch.save(state, checkpoint.path / "optimizer.pt")
+    try:
+        with pytest.raises(ValueError, match="(?i)(adamw|optimizer|moment|step)"):
+            source.restore(checkpoint)
+    finally:
+        _assert_tensor_tree_equal(before_weights, _weights(harness.model))
+        assert source.state_dict() == before_control
+        after = source.snapshot(tmp_path / "after-rejection")
+        _assert_tensor_tree_equal(
+            before_optimizer,
+            torch.load(
+                after.path / "optimizer.pt", map_location="cpu", weights_only=True
+            ),
+        )

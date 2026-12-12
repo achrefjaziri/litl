@@ -839,12 +839,13 @@ def _harness(
     jsonl = observers.JsonlObserver(root, sample_log_every=sample_every)
     recipe = RecipeConfig(
         name="step-six-test",
-        loop=LoopConfig(
-            batch_size=2,
-            probe_steps=2,
-            checkpoint_every=checkpoint_every,
-            sample_log_every=sample_every,
-            seed=17,
+        loop=LoopConfig.model_validate(
+            {
+                "probe_steps": 2,
+                "checkpoint_every": checkpoint_every,
+                "sample_log_every": sample_every,
+                "seed": 17,
+            }
         ),
         budget=config,
         source=SlotConfig(type="mock-source"),

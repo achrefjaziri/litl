@@ -213,7 +213,6 @@ def _recipe_data(*, observers: bool = False) -> dict[str, Any]:
     return {
         "name": "cli-smoke",
         "loop": {
-            "batch_size": 2,
             "probe_steps": 2,
             "seed": 7,
             "checkpoint_every": 2,
@@ -943,7 +942,7 @@ def test_cli_run_directory_resume_selects_latest_completed_checkpoint(
     "failure,expected",
     [
         ("missing-recipe", "missing.yaml"),
-        ("invalid-value", "batch_size"),
+        ("invalid-value", "probe_steps"),
         ("invalid-override", "override"),
         ("unknown-plugin", "missing-source"),
         ("missing-checkpoint", "checkpoint"),
@@ -963,7 +962,7 @@ def test_cli_errors_return_one_and_explain_on_stderr(
     if failure == "missing-recipe":
         args[1] = str(tmp_path / "missing.yaml")
     elif failure == "invalid-value":
-        args.extend(["--set", "loop.batch_size=0"])
+        args.extend(["--set", "loop.probe_steps=0"])
     elif failure == "invalid-override":
         args.extend(["--set", "not-an-override"])
     elif failure == "unknown-plugin":
@@ -1415,7 +1414,7 @@ def test_hf_recipe_validation_and_inspection_without_optional_ml_backends(
         yaml.safe_dump(
             {
                 "name": "schema-inspection",
-                "loop": {"batch_size": 2},
+                "loop": {},
                 "budget": {"max_steps": 4},
                 "source": {"type": "hf", "params": {"model": "unused-local-model"}},
                 "learner": {"type": "hf", "params": {"model": "unused-local-model"}},
@@ -1521,3 +1520,90 @@ assert not any(name.split(".")[0] in blocked for name in sys.modules)
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("target_kind", ["nonempty_directory", "file"])
+def test_cli_fresh_out_rejects_existing_data_without_overwriting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    target_kind: str,
+) -> None:
+    from litl.core.errors import RecipeValidationError
+
+    cli = importlib.import_module("litl.cli")
+    registry = _registry(monkeypatch)
+    recipe = _write_recipe(tmp_path)
+    output = tmp_path / "existing-output"
+    if target_kind == "file":
+        output.write_bytes(b"existing output file\x00\xff")
+        before = {output.name: output.read_bytes()}
+    else:
+        output.mkdir()
+        (output / "manifest.json").write_bytes(b'{"sentinel": "original manifest"}\n')
+        (output / "events.jsonl").write_bytes(b'{"sentinel": "original event"}\n')
+        store = ExampleStore(output / "store")
+        store.put_batch(
+            (Example("saved", {"text": "keep"}, Provenance("fixture", 17)),)
+        )
+        before = _run_files(output)
+        assert {"manifest.json", "events.jsonl", "store/index.json"} <= before.keys()
+        assert any(name.endswith(".parquet") for name in before)
+    search = cli._search
+    errors: list[RecipeValidationError] = []
+
+    def observe_error(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return search(*args, **kwargs)
+        except RecipeValidationError as error:
+            errors.append(error)
+            raise
+
+    monkeypatch.setattr(cli, "_search", observe_error)
+    try:
+        assert (
+            cli.main(["search", str(recipe), "--out", str(output)], registry=registry)
+            == 1
+        )
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert len(captured.err.splitlines()) == 1 and "Traceback" not in captured.err
+        assert len(errors) == 1
+        assert str(output) in captured.err
+        assert re.search(
+            r"(?i)(empty|exists|existing|directory|overwrite)", captured.err
+        )
+    finally:
+        after = (
+            {output.name: output.read_bytes()}
+            if output.is_file()
+            else _run_files(output)
+        )
+        assert after == before
+
+
+@pytest.mark.parametrize("existing_empty", [False, True])
+def test_cli_fresh_out_accepts_missing_or_empty_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    existing_empty: bool,
+) -> None:
+    cli = importlib.import_module("litl.cli")
+    registry = _registry(monkeypatch)
+    # Keep the recipe outside the output, including when output is pytest's tmp_path.
+    recipes = tmp_path.parent / (tmp_path.name + "-recipes")
+    recipes.mkdir()
+    recipe = _write_recipe(recipes)
+    output = tmp_path if existing_empty else tmp_path / "new-output"
+    if existing_empty:
+        assert list(output.iterdir()) == []
+    else:
+        assert not output.exists()
+    assert (
+        cli.main(["search", str(recipe), "--out", str(output)], registry=registry) == 0
+    )
+    assert capsys.readouterr().err == ""
+    assert (output / "manifest.json").is_file()
+    assert (output / "store" / "index.json").is_file()
+    assert len(_step_records(output)) == 5

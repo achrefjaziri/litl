@@ -223,8 +223,14 @@ def test_entrypoint_collisions_raise_and_leave_group_unloaded(
     assert f"{FirstPlugin.__module__}.{FirstPlugin.__qualname__}" in str(caught.value)
     assert conflict.load_calls == 1
 
-    groups["litl.sources"] = []
+    assert SlotKind.SOURCE not in registry._loaded
+    assert registry._plugins[SlotKind.SOURCE] == (
+        {"shared": FirstPlugin} if pre_registered else {}
+    )
+    # Repair only the conflicting entry; the earlier valid entry remains discoverable.
+    conflict.name = "repaired"
     assert registry.get(SlotKind.SOURCE, "shared") is FirstPlugin
+    assert registry.get(SlotKind.SOURCE, "repaired") is SecondPlugin
     assert calls == ["litl.sources", "litl.sources"]
 
 
@@ -252,23 +258,31 @@ def test_entrypoint_load_errors_propagate_and_allow_retry(
     assert calls == ["litl.sources", "litl.signals", "litl.signals", "litl.signals"]
 
 
+@pytest.mark.parametrize("error_type", [ImportError, RuntimeError])
 def test_group_stays_unloaded_when_a_later_entrypoint_fails(
     discovery: Discovery,
+    error_type: type[Exception],
 ) -> None:
     groups, calls = discovery
     first = StubEntryPoint("first", FirstPlugin)
-    later = StubEntryPoint("later", SecondPlugin, error=RuntimeError("later failure"))
+    later = StubEntryPoint("later", SecondPlugin, error=error_type("later failure"))
     groups["litl.sources"] = [first, later]
     registry = PluginRegistry()
-    with pytest.raises(RuntimeError, match="later failure"):
+    registry.register(SlotKind.SIGNAL, "unrelated", FirstPlugin)
+    registry.load_entrypoints(SlotKind.SIGNAL)
+    with pytest.raises(error_type, match="later failure"):
         registry.load_entrypoints(SlotKind.SOURCE)
     assert first.load_calls == later.load_calls == 1
 
-    groups["litl.sources"] = [later]
+    assert registry._plugins[SlotKind.SOURCE] == {}
+    assert SlotKind.SOURCE not in registry._loaded
+    assert registry.get(SlotKind.SIGNAL, "unrelated") is FirstPlugin
+    assert SlotKind.SIGNAL in registry._loaded
     later.error = None
     assert registry.get(SlotKind.SOURCE, "later") is SecondPlugin
-    assert calls == ["litl.sources", "litl.sources"]
-    assert later.load_calls == 2
+    assert registry.get(SlotKind.SOURCE, "first") is FirstPlugin
+    assert calls == ["litl.signals", "litl.sources", "litl.sources"]
+    assert first.load_calls == later.load_calls == 2
 
 
 @pytest.mark.parametrize("name", ["", " ", "\t", "\n", " \t\n"])

@@ -8,6 +8,7 @@ test-only and does not prescribe learner private fields.
 import gc
 import importlib
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -284,7 +285,6 @@ def learner_factory(
                 "lr": 0.001,
                 "weight_decay": 0.0,
                 "max_grad_norm": 1.0,
-                "inner_steps": 2,
                 **overrides,
             }
         )
@@ -475,7 +475,7 @@ def test_schema_and_explicit_class_metadata(hf_module: ModuleType) -> None:
         "lr",
         "weight_decay",
         "max_grad_norm",
-        "inner_steps",
+        "eval_micro_batch",
     }
     assert "mode" not in get_type_hints(schema)
     hints = get_type_hints(cls)
@@ -491,7 +491,8 @@ def test_schema_and_explicit_class_metadata(hf_module: ModuleType) -> None:
     assert isinstance(cls.cache_version, str) and cls.cache_version
     config = schema.model_validate({"model": "offline/local-model"})
     assert not hasattr(cls, "mode")
-    assert config.inner_steps >= 1 and config.lr > 0 and config.weight_decay >= 0
+    assert config.eval_micro_batch == 32
+    assert config.lr > 0 and config.weight_decay >= 0
     assert config.max_grad_norm > 0
     with pytest.raises(ValidationError, match="extra_forbidden"):
         schema.model_validate({"model": "local", "speculative_knob": True})
@@ -513,10 +514,10 @@ def test_schema_and_explicit_class_metadata(hf_module: ModuleType) -> None:
         ("lr", -0.1),
         ("weight_decay", -0.1),
         ("max_grad_norm", 0),
-        ("inner_steps", 0),
-        ("inner_steps", -1),
-        ("inner_steps", True),
-        ("inner_steps", 1.5),
+        ("eval_micro_batch", 0),
+        ("eval_micro_batch", -1),
+        ("eval_micro_batch", True),
+        ("eval_micro_batch", 1.5),
     ]
     + [
         (name, value)
@@ -1382,7 +1383,7 @@ def test_fresh_process_is_lazy_with_registered_hf_learner(
             from litl.core.manifest import write_manifest
             from litl.core.registry import PluginRegistry, SlotKind
             recipe = RecipeConfig.model_validate({
-                "name": "lazy-learner", "loop": {"batch_size": 2},
+                "name": "lazy-learner", "loop": {},
                 "budget": {"max_steps": 1}, "source": {"type": "schema-only"},
                 "learner": {"type": "hf", "params": {
                     "model": "must-not-download/model",
@@ -1428,7 +1429,8 @@ def test_fresh_process_is_lazy_with_registered_hf_learner(
                 resolved = validated.resolved_recipe().learner.params
                 assert "mode" not in resolved
                 assert validated.resolved_recipe().loop.probe_mode.value == mode
-                assert "inner_steps" in resolved and "lr" in resolved
+                assert "inner_steps" not in resolved
+                assert resolved["eval_micro_batch"] == 32 and "lr" in resolved
         """)
     if action == "cli-help":
         executable = shutil.which("litl")
@@ -1463,3 +1465,234 @@ def test_fresh_process_is_lazy_with_registered_hf_learner(
     )
     if action == "cli-help":
         assert "usage:" in result.stdout.lower() and "search" in result.stdout
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_trainable_learner_rejects_16_bit_master_weights(
+    hf_module: ModuleType, dtype: str
+) -> None:
+    with pytest.raises(ValidationError) as caught:
+        hf_module.HFLearnerConfig(model="offline/local-model", dtype=dtype)
+    message = str(caught.value).lower()
+    assert "trainable" in message and "master" in message
+    assert "16-bit" in message and "float32" in message
+    assert hf_module.HFLearnerConfig(model="local", dtype="float32").dtype == "float32"
+
+
+def test_learner_rejects_removed_inner_steps(hf_module: ModuleType) -> None:
+    with pytest.raises(ValidationError) as caught:
+        hf_module.HFLearnerConfig(model="local", inner_steps=2)
+    assert any(
+        error["loc"] == ("inner_steps",) and error["type"] == "extra_forbidden"
+        for error in caught.value.errors()
+    )
+
+
+@pytest.mark.parametrize("verb", VERBS)
+def test_update_verbs_require_explicit_integer_steps(
+    hf_module: ModuleType, verb: str
+) -> None:
+    operation = getattr(hf_module.HFLearner, verb)
+    parameter = inspect.signature(operation).parameters["steps"]
+    assert parameter.default is inspect.Parameter.empty
+    assert get_type_hints(operation)["steps"] is int
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("verb", VERBS)
+@pytest.mark.parametrize("steps", [None, 0, -1, True, False, 1.5, "2", "omitted"])
+def test_update_verbs_reject_missing_or_invalid_steps_without_mutation(
+    learner_factory: Callable[..., LearnerHarness], verb: str, steps: Any
+) -> None:
+    harness = learner_factory()
+    before = harness.state()
+    kwargs = {} if steps == "omitted" else {"steps": steps}
+    try:
+        with pytest.raises((TypeError, ValueError), match="(?i)steps"):
+            getattr(harness.learner, verb)(
+                _batch(), eval_batches={}, request=ArtifactRequest(), seed=17, **kwargs
+            )
+    finally:
+        assert harness.state() == before
+
+
+@pytest.mark.parametrize("value", [1, 2, 32, None])
+def test_eval_micro_batch_accepts_positive_int_or_none(
+    hf_module: ModuleType, value: int | None
+) -> None:
+    config = hf_module.HFLearnerConfig(model="local", eval_micro_batch=value)
+    assert config.eval_micro_batch == value
+
+
+@pytest.mark.parametrize("value", [0, -1, True, False, 1.5, "2"])
+def test_eval_micro_batch_rejects_invalid_values(
+    hf_module: ModuleType, value: Any
+) -> None:
+    with pytest.raises(ValidationError) as caught:
+        hf_module.HFLearnerConfig(model="local", eval_micro_batch=value)
+    errors = caught.value.errors()
+    assert any(
+        error["loc"] == ("eval_micro_batch",) and error["type"] != "extra_forbidden"
+        for error in errors
+    ), "eval_micro_batch must be a validated field, not an unknown extra"
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("kind", ["parameter", "gradient"])
+@pytest.mark.parametrize("steps", [1, 3])
+def test_train_step_recovers_exact_pre_hook_parameters_and_clears_rogue_grads(
+    learner_factory: Callable[..., LearnerHarness], kind: str, steps: int
+) -> None:
+    torch = _backend("torch")
+    harness = learner_factory()
+    _probe(harness.learner, verb="train_step", steps=1)
+    before_hook: list[Any] = []
+
+    def corrupt(ctx: Any) -> float:
+        # For steps=3, preserve the two successful updates preceding the hook.
+        before_hook.append(_bits(tuple(ctx.parameters)))
+        assert all(parameter.grad is None for parameter in ctx.parameters)
+        with torch.no_grad():
+            if kind == "parameter":
+                ctx.parameters[0].add_(0.25)
+            else:
+                ctx.parameters[0].grad = torch.ones_like(ctx.parameters[0])
+        return 0.0
+
+    try:
+        with pytest.raises(RuntimeError, match="(?i)(hook|parameter|grad)"):
+            _probe(
+                harness.learner,
+                verb="train_step",
+                steps=steps,
+                hooks=(HookSpec("corrupt", "1", kind, lambda: corrupt),),
+            )
+    finally:
+        assert len(before_hook) == 1
+        assert _bits(tuple(harness.model.parameters())) == before_hook[0]
+        assert all(parameter.grad is None for parameter in harness.model.parameters())
+
+
+def _variable_length_eval_batch() -> tuple[Example, ...]:
+    # More than the default 32 rows, with very different target counts.
+    return tuple(
+        Example(
+            f"eval-{index}",
+            {
+                "token_ids": [
+                    3 + (index + offset) % 100 for offset in range(2 + index % 19)
+                ]
+            },
+            Provenance("offline-fixture", 17),
+        )
+        for index in range(35)
+    )
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("micro_batch", [1, 2, 32, None])
+def test_evaluate_micro_batches_match_token_weighted_reference(
+    learner_factory: Callable[..., LearnerHarness], micro_batch: int | None
+) -> None:
+    harness = learner_factory(eval_micro_batch=micro_batch)
+    batch = _variable_length_eval_batch()
+    expected_loss, expected_rows = _manual_loss(harness.model, batch)
+    before = harness.state()
+    result = harness.learner.evaluate(batch)
+    assert result.loss == pytest.approx(expected_loss, abs=1e-6, rel=0)
+    assert result.per_example_losses == pytest.approx(expected_rows, abs=1e-6, rel=0)
+    counts = [len(example.payload["token_ids"]) - 1 for example in batch]
+    assert result.loss == pytest.approx(
+        sum(
+            loss * count
+            for loss, count in zip(result.per_example_losses, counts, strict=True)
+        )
+        / sum(counts),
+        abs=1e-6,
+        rel=0,
+    )
+    assert result.flops == estimate_forward_flops(
+        sum(parameter.numel() for parameter in harness.model.parameters()),
+        sum(len(example.payload["token_ids"]) for example in batch),
+    )
+    assert harness.state() == before
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("micro_batch", [1, 2, 32, None])
+def test_evaluate_rows_chunks_forwards_and_omits_unused_final_position(
+    learner_factory: Callable[..., LearnerHarness],
+    monkeypatch: pytest.MonkeyPatch,
+    micro_batch: int | None,
+) -> None:
+    harness = learner_factory(eval_micro_batch=micro_batch)
+    rows = tuple(
+        example.payload["token_ids"] for example in _variable_length_eval_batch()
+    )
+    seen: list[tuple[int, int]] = []
+    forward = harness.model.forward
+
+    def observe(*args: Any, **kwargs: Any) -> Any:
+        seen.append(tuple(kwargs["input_ids"].shape))
+        return forward(*args, **kwargs)
+
+    monkeypatch.setattr(harness.model, "forward", observe)
+    result = harness.learner._evaluate_rows(rows)
+    size = len(rows) if micro_batch is None else micro_batch
+    expected = [
+        (len(rows[start : start + size]), max(map(len, rows[start : start + size])) - 1)
+        for start in range(0, len(rows), size)
+    ]
+    assert seen == expected
+    assert len(result.per_example_losses) == len(rows)
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("verb", ["evaluate", "train_step"])
+@pytest.mark.parametrize("check", ["shifted_forward", "zero_copy_logits"])
+def test_causal_loss_omits_final_position_and_reuses_logits_storage(
+    learner_factory: Callable[..., LearnerHarness],
+    monkeypatch: pytest.MonkeyPatch,
+    verb: str,
+    check: str,
+) -> None:
+    torch = _backend("torch")
+    harness = learner_factory()
+    batch = _batch()
+    forward = harness.model.forward
+    cross_entropy = torch.nn.functional.cross_entropy
+    shapes: list[tuple[int, int]] = []
+    storage: list[int] = []
+    shares_storage: list[bool] = []
+
+    def observe(*args: Any, **kwargs: Any) -> Any:
+        shapes.append(tuple(kwargs["input_ids"].shape))
+        output = forward(*args, **kwargs)
+        storage.append(output.logits.untyped_storage().data_ptr())
+        return output
+
+    def observe_loss(input: Any, *args: Any, **kwargs: Any) -> Any:
+        shares_storage.append(input.untyped_storage().data_ptr() == storage[-1])
+        return cross_entropy(input, *args, **kwargs)
+
+    monkeypatch.setattr(harness.model, "forward", observe)
+    monkeypatch.setattr(torch.nn.functional, "cross_entropy", observe_loss)
+    if verb == "evaluate":
+        harness.learner.evaluate(batch)
+    else:
+        harness.learner.train_step(
+            batch,
+            eval_batches={},
+            request=ArtifactRequest(),
+            steps=1,
+            seed=17,
+        )
+    if check == "shifted_forward":
+        assert shapes == [
+            (len(batch), max(len(e.payload["token_ids"]) for e in batch) - 1)
+        ]
+    else:
+        assert shares_storage and all(shares_storage), (
+            "Cross entropy must consume a view of logits, "
+            "without a vocabulary-sized gather/copy"
+        )

@@ -62,20 +62,30 @@ class HFSourceConfig(BaseModel):
     """Frozen construction parameters for a local model directory or Hub ID.
 
     Sampling defaults are untruncated at temperature 1.0. CPU float32 is the
-    default; CUDA and float16/bfloat16 are explicit choices. Model weights and
+    default; trainable master weights support only float32. Model weights and
     optional frameworks are loaded only by HFSource.from_config().
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     model: str = Field(min_length=1)
-    dtype: Literal["float32", "float16", "bfloat16"] = "float32"
+    dtype: Literal["float32"] = "float32"
     device: str = "cpu"
     lr: float = Field(default=1e-4, gt=0)
     weight_decay: float = Field(default=0.0, ge=0)
     max_grad_norm: float = Field(default=1.0, gt=0)
     max_new_tokens: int = Field(default=32, gt=0, strict=True)
     sampling_params: SamplingParams = Field(default_factory=SamplingParams)
+
+    @field_validator("dtype", mode="before")
+    @classmethod
+    def validate_dtype(cls, value: Any) -> Any:
+        """Explain why reduced-precision trainable weights are unsupported."""
+        if value in ("float16", "bfloat16"):
+            raise ValueError(
+                "16-bit trainable master weights are unsupported; use float32"
+            )
+        return value
 
     @field_validator("model", "device")
     @classmethod
@@ -543,13 +553,14 @@ class HFSource:
         return CheckpointRef(destination)
 
     def restore(self, checkpoint: CheckpointRef) -> None:
-        """Restore model and AdamW state from a compatible local snapshot.
+        """Validate complete weights and raw AdamW state before committing either.
 
         Args:
             checkpoint: Reference returned by snapshot(), including after relocation.
 
         Raises:
-            ValueError: Snapshot version, configuration, or weights are incompatible.
+            ValueError: Snapshot version, configuration, weights, or AdamW state
+                are incompatible. Rejection leaves live weights/state untouched.
             OSError: Snapshot files are absent or unreadable.
         """
         import torch
@@ -562,6 +573,7 @@ class HFSource:
                 "HFSource snapshot version or configuration does not match"
             )
         weights = load_file(path / "model.safetensors", device="cpu")
+        optimizer_state = optimizer = None
         try:
             current = self._model.state_dict()
             if weights.keys() != current.keys():
@@ -584,15 +596,58 @@ class HFSource:
                     "HFSource snapshot must contain AdamW state and param_groups"
                 )
             optimizer = self._new_optimizer()
-            optimizer.load_state_dict(optimizer_state)
-            for state in optimizer.state.values():
-                for value in state.values():
-                    if torch.is_tensor(value) and not bool(torch.isfinite(value).all()):
+            if (
+                optimizer_state["param_groups"]
+                != optimizer.state_dict()["param_groups"]
+            ):
+                raise ValueError("HFSource snapshot AdamW settings do not match")
+            if not isinstance(optimizer_state["state"], dict):
+                raise ValueError("HFSource snapshot AdamW state must be a mapping")
+            parameters = {
+                index: parameter
+                for saved, live in zip(
+                    optimizer_state["param_groups"], optimizer.param_groups, strict=True
+                )
+                for index, parameter in zip(
+                    saved["params"], live["params"], strict=True
+                )
+            }
+            # Validate serialized buffers before AdamW.load_state_dict can cast
+            # their dtypes to the live parameters and conceal an invalid snapshot.
+            for index, state in optimizer_state["state"].items():
+                if (
+                    type(index) is not int
+                    or index not in parameters
+                    or not isinstance(state, dict)
+                    or set(state) != {"step", "exp_avg", "exp_avg_sq"}
+                ):
+                    raise ValueError("Invalid HFSource snapshot AdamW state fields")
+                parameter = parameters[index]
+                step = state["step"]
+                if (
+                    not isinstance(step, torch.Tensor)
+                    or step.ndim != 0
+                    or not bool(torch.isfinite(step))
+                    or float(step) < 0
+                    or not float(step).is_integer()
+                ):
+                    raise ValueError("Invalid HFSource snapshot AdamW step counter")
+                for name in ("exp_avg", "exp_avg_sq"):
+                    value = state[name]
+                    if (
+                        not isinstance(value, torch.Tensor)
+                        or value.shape != parameter.shape
+                        or value.dtype != parameter.dtype
+                        or not bool(torch.isfinite(value).all())
+                        or (name == "exp_avg_sq" and bool((value < 0).any()))
+                    ):
                         raise ValueError(
-                            "HFSource snapshot contains non-finite AdamW state"
+                            f"Invalid HFSource snapshot AdamW moment: {name}"
                         )
+            optimizer.load_state_dict(optimizer_state)
             self._model.load_state_dict(weights, strict=True)
             self._optimizer = optimizer
             self._optimizer.zero_grad(set_to_none=True)
         finally:
             weights.clear()
+            del optimizer_state, optimizer
