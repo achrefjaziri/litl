@@ -24,6 +24,7 @@ import tomllib
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from functools import wraps
 from importlib import metadata
 from pathlib import Path
 from types import ModuleType
@@ -1070,6 +1071,25 @@ def test_upstream_profile_schema_defaults_without_backends(
     assert configured.gradient_checkpointing is True
 
 
+def test_allow_tf32_is_strict_opt_in_without_backends(hf_module: ModuleType) -> None:
+    schema = hf_module.HFSourceConfig
+    default = schema.model_validate({"model": "offline/local"})
+    assert default.model_dump().get("allow_tf32") is False
+    for enabled in (False, True):
+        configured = schema.model_validate(
+            {"model": "offline/local", "allow_tf32": enabled}
+        )
+        assert configured.model_dump()["allow_tf32"] is enabled
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, 0.0, "false", "true"])
+def test_allow_tf32_rejects_non_booleans(hf_module: ModuleType, value: Any) -> None:
+    with pytest.raises(ValidationError, match="bool_type"):
+        hf_module.HFSourceConfig.model_validate(
+            {"model": "offline/local", "allow_tf32": value}
+        )
+
+
 @pytest.mark.parametrize(
     "field,value",
     [
@@ -1466,3 +1486,60 @@ def test_upstream_update_restores_each_module_mode_and_rng_on_every_exit(
     assert tuple(module.training for module in modules) == modes
     assert torch.equal(torch.get_rng_state(), rng)
     assert all(parameter.grad is None for parameter in harness.model.parameters())
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize(
+    "operation", ["generate", "recorded_policy", "epigen_upstream"]
+)
+@pytest.mark.parametrize("allow_tf32", [False, True])
+@pytest.mark.parametrize("fail_forward", [False, True])
+def test_allow_tf32_is_scoped_to_source_calls_and_restored_on_every_exit(
+    source_factory: Callable[..., SourceHarness],
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    allow_tf32: bool,
+    fail_forward: bool,
+) -> None:
+    torch = _backend("torch")
+    original_tf32 = torch.backends.cuda.matmul.allow_tf32
+    prior_tf32 = not allow_tf32
+    try:
+        # The global flag can be observed on CPU, without requiring CUDA hardware.
+        torch.backends.cuda.matmul.allow_tf32 = prior_tf32
+        harness = source_factory(
+            allow_tf32=allow_tf32,
+            objective=("recorded_policy" if operation == "generate" else operation),
+        )
+        assert torch.backends.cuda.matmul.allow_tf32 is prior_tf32
+        forward = harness.model.forward
+        observed: list[bool] = []
+
+        @wraps(forward)
+        def observe(*args: Any, **kwargs: Any) -> Any:
+            observed.append(torch.backends.cuda.matmul.allow_tf32)
+            if fail_forward:
+                raise RuntimeError("injected TF32 source forward failure")
+            return forward(*args, **kwargs)
+
+        monkeypatch.setattr(harness.model, "forward", observe)
+
+        def invoke() -> None:
+            if operation == "generate":
+                harness.source.generate(_spec(), seed=17)
+            else:
+                harness.source.update_weights(
+                    _seeded_update(_upstream_examples(), (1.0, 1.0), 17)
+                )
+
+        for _ in range(2):
+            observed.clear()
+            if fail_forward:
+                with pytest.raises(RuntimeError, match="injected TF32 source"):
+                    invoke()
+            else:
+                invoke()
+            assert torch.backends.cuda.matmul.allow_tf32 is prior_tf32
+            assert observed and all(value is allow_tf32 for value in observed)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = original_tf32

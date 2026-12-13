@@ -479,6 +479,7 @@ def test_schema_and_explicit_class_metadata(hf_module: ModuleType) -> None:
         "sequence_view",
         "revision",
         "gradient_checkpointing",
+        "allow_tf32",
     }
     assert "mode" not in get_type_hints(schema)
     hints = get_type_hints(cls)
@@ -1992,6 +1993,25 @@ def test_sequence_profile_schema_defaults_without_backends(
     assert configured.gradient_checkpointing is True
 
 
+def test_allow_tf32_is_strict_opt_in_without_backends(hf_module: ModuleType) -> None:
+    schema = hf_module.HFLearnerConfig
+    default = schema.model_validate({"model": "offline/local"})
+    assert default.model_dump().get("allow_tf32") is False
+    for enabled in (False, True):
+        configured = schema.model_validate(
+            {"model": "offline/local", "allow_tf32": enabled}
+        )
+        assert configured.model_dump()["allow_tf32"] is enabled
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, 0.0, "false", "true"])
+def test_allow_tf32_rejects_non_booleans(hf_module: ModuleType, value: Any) -> None:
+    with pytest.raises(ValidationError, match="bool_type"):
+        hf_module.HFLearnerConfig.model_validate(
+            {"model": "offline/local", "allow_tf32": value}
+        )
+
+
 @pytest.mark.parametrize(
     "field,value",
     [
@@ -2044,6 +2064,47 @@ def _sequence_call(
         steps=1,
         seed=91,
     )
+
+
+@pytest.mark.torch
+@pytest.mark.parametrize("verb", ["evaluate", "probe", "train_step"])
+@pytest.mark.parametrize("allow_tf32", [False, True])
+@pytest.mark.parametrize("fail_forward", [False, True])
+def test_allow_tf32_is_scoped_to_learner_calls_and_restored_on_every_exit(
+    learner_factory: Callable[..., LearnerHarness],
+    monkeypatch: pytest.MonkeyPatch,
+    verb: str,
+    allow_tf32: bool,
+    fail_forward: bool,
+) -> None:
+    torch = _backend("torch")
+    original_tf32 = torch.backends.cuda.matmul.allow_tf32
+    prior_tf32 = not allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = prior_tf32
+        harness = learner_factory(allow_tf32=allow_tf32)
+        assert torch.backends.cuda.matmul.allow_tf32 is prior_tf32
+        forward = harness.model.forward
+        observed: list[bool] = []
+
+        def observe(*args: Any, **kwargs: Any) -> Any:
+            observed.append(torch.backends.cuda.matmul.allow_tf32)
+            if fail_forward:
+                raise RuntimeError("injected TF32 learner forward failure")
+            return forward(*args, **kwargs)
+
+        monkeypatch.setattr(harness.model, "forward", observe)
+        for _ in range(2):
+            observed.clear()
+            if fail_forward:
+                with pytest.raises(RuntimeError, match="injected TF32 learner"):
+                    _sequence_call(harness, verb, _batch())
+            else:
+                _sequence_call(harness, verb, _batch())
+            assert torch.backends.cuda.matmul.allow_tf32 is prior_tf32
+            assert observed and all(value is allow_tf32 for value in observed)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = original_tf32
 
 
 @pytest.mark.torch

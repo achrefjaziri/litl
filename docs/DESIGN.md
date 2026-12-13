@@ -1,5 +1,36 @@
 # litl — Locked Design
 
+## Step 12.5 implementation contract
+
+This amendment supersedes the older UX/default descriptions below. Pass A tests
+remain unchanged. Public `token_weighted_mean` reduces a nonempty sequence of
+`BatchLoss` by total loss/total targets. Hook factories return callbacks accepting
+`ProbeHookContext`; diagnostics live at `ProbeArtifacts.hook_results[spec.name]`,
+and arbitrary derivative work leaves total FLOPs unknown. `EvalEvent.step` counts
+completed steps: join it to `StepEvent.step + 1`.
+
+Missing selected evaluation groups raise `RecipeValidationError` with missing
+and sorted available names, before learner work when group names are known.
+Sample Parquet retains tagged payloads and adds nullable UTF-8 `text`; a sample's
+signal is shared step credit, not an individual-example reward.
+
+Search completion reports cumulative steps, stop reason, run directory, and last
+committed checkpoint on stdout. SIGINT returns 130 with one stderr line and the
+last committed checkpoint. Resume errors identify non-budget dot-path differences
+when the original resolved recipe is available, before changing run files.
+Successful file evaluation publishes `<out>.provenance.json` atomically, recording
+resolved parameters, canonical config/local-dataset SHA-256, and evaluated paths
+and completed steps; validation failure publishes neither output nor provenance.
+
+Both HF roles default to strict `allow_tf32=False`; each execution scopes the
+matmul flag and restores the caller's setting in `finally`, including errors.
+The 124M gate/full recipes disable gradient checkpointing by default. These knobs
+participate in resolved recipe, cache, and resume identity. GPU runs should use
+local scratch for output to avoid NFS checkpoint stalls. Step timers cover work
+through the source update and exclude observer/sample/checkpoint writes; process
+wall time includes startup, output, and teardown. Step 12 sign-off and verification
+results belong in PROGRESS and FIDELITY; no later algorithm is implemented here.
+
 ## 1. Locked Architecture and Core Invariants
 
 `litl` is a learner-in-the-loop synthetic-data framework and hotswap benchmarking harness. It sits above open-loop generation tools (`vLLM`, `HuggingFace`, `distilabel`, `DataDreamer`) and RL/training libraries (`TRL`, `PyTorch FSDP2`) without replacing them.
@@ -238,8 +269,11 @@ advantage-weighted log probabilities by the total completion next-token targets.
 It restores module modes individually on every exit. `stop_on_eos=False` retains
 exactly `max_new_tokens` completion tokens, including interior EOS tokens.
 
-Both HF roles accept `revision` and `gradient_checkpointing`; resolved defaults
-participate in recipe/cache identity. A shared, backend-lazy helper fingerprints
+Both HF roles accept `revision`, `gradient_checkpointing`, and strict
+`allow_tf32=False`; resolved defaults participate in recipe/cache identity.
+The 124M gate/full recipes disable checkpointing by default. A shared,
+backend-lazy context manager applies the matmul TF32 setting during execution
+and restores the prior global setting in `finally`. A shared helper fingerprints
 tokenizer vocabulary, special tokens, and available backend tokenization rules,
 independently of filesystem location. Sources persist `tokenizer_id`; learners
 reject a supplied mismatched identity while accepting legacy examples without it.
@@ -314,6 +348,12 @@ v1 records use the checkpoint's completed step, summed nullable budget FLOPs,
 and recorded wall time, without adding evaluation work. A standalone checkpoint
 without run state reports step 0, unknown FLOPs, and 0.0 seconds. A learner snapshot
 inside a completed step inherits that step's state. File output is flushed to a
-temporary sibling and atomically replaced only after all evaluations succeed;
-stdout flushes each record as it completes. CLI help and syntax errors remain
-stdlib-only. No GPU dogfooding or new upstream fidelity claim is included.
+temporary sibling and atomically replaced only after all evaluations succeed.
+With `--out`, `<out>.provenance.json` records `schema_version: 1`, `target`,
+`evaluator_type`, `resolved_config`, canonical `config_sha256`, local-file
+`dataset_sha256` (otherwise null), and `checkpoints` entries with `step` and
+`path`. Both files are staged before publication; each replacement is atomic,
+without a transaction across the pair. Validation failure publishes neither.
+Stdout flushes each record as it completes. CLI help and syntax errors remain
+stdlib-only. The evaluation implementation alone establishes no GPU fidelity;
+the recorded Step 12 evidence and acceptance scope are in FIDELITY and PROGRESS.

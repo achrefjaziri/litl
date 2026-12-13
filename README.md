@@ -47,6 +47,15 @@ Cache hits retain cached FLOPs as logical work for comparable budgets; they do
 not measure physical compute performed on the hit. A FLOPs budget rejects unknown compute. Steps, generated tokens, learner updates,
 and elapsed seconds are tracked separately.
 
+`StepEvent.wall_clock_seconds` starts just before `optimizer.ask()` and ends
+after the source update and trajectory bookkeeping. It includes generation,
+store/cache work, learner work, and signal computation, but excludes observer
+callbacks, sample writes, and checkpoint writes. Budget wall time is different:
+it adds the restored offset to the larger of elapsed monotonic time since tracker
+creation/restoration and summed step durations, so it includes intervening I/O
+and excludes resume downtime. Process wall time also includes CLI startup, model
+loading, and teardown. Summed step durations are not end-to-end throughput.
+
 ## Offline CPU smoke
 
 Run from the repository root after installing the Torch extra. Prepare the local
@@ -75,21 +84,26 @@ and nonempty directories are rejected before model construction or writes; choos
 a new `--out` or use `--resume`. Expect four JSONL step
 events, eight generated examples and logged samples, and committed checkpoints
 at steps 2 and 4. Tests require summed four-step execution below 15 seconds and use a
-180-second subprocess guard to accommodate startup variability. The CLI currently
-has no success summary; inspect
-`manifest.json`, `events.jsonl`, `samples.parquet`, and `checkpoints/` in `--out`.
+180-second subprocess guard to accommodate startup variability. Successful search
+prints one stdout line with completed steps, stop reason, run directory, and the
+last committed checkpoint. SIGINT exits 130 with one stderr line naming that
+checkpoint, if available. Inspect `manifest.json`, `events.jsonl`,
+`samples.parquet`, and `checkpoints/` in `--out` for detailed results.
 
 To exercise resume manually, first run into a fresh output directory with
 `--set budget.max_steps=2`. Repeat the command with
 `--resume /path/to/run/checkpoints/step_000002` and omit that budget override.
 Keep the same output directory, seed, and model paths. Only budget changes are
 allowed on resume; the initial manifest stays unchanged and continuation details
-go to `resume_history.jsonl`. A checkpoint needs its owning run's store shards.
+go to `resume_history.jsonl`. A mismatch identifies changed fields, such as
+`loop.seed`, before modifying run files. A checkpoint needs its owning run's
+store shards.
 
 The smoke uses `hf` source/learner, `epiplexity`, and `reinforce`. Its signal sums
 evaluation loss drops and reports training-loss AUC separately. The initial empty
-replay buffer gives zero reward. Upstream current-plus-replay reward fidelity and
-the GPU health gate remain unverified; this run establishes CPU integration.
+replay buffer gives zero reward. This run establishes CPU integration; upstream
+current-plus-replay comparisons and GPU health evidence are recorded separately
+in [FIDELITY](docs/FIDELITY.md).
 
 ## HF configuration
 
@@ -107,6 +121,19 @@ chunks. Failed hooks restore their pre-hook weights and clear stray gradients;
 updates. Plugin discovery and source snapshot validation publish state only on
 success, and REINFORCE rejects duplicate replay IDs.
 
+Both HF roles default to `allow_tf32: false`. Opt in explicitly with
+`--set source.params.allow_tf32=true --set learner.params.allow_tf32=true` for
+CUDA matmul TF32; each call restores the previous global backend setting on
+success or error. This changes recipe/cache/resume identity. The 124M gate/full
+recipes default to `gradient_checkpointing: false` for throughput and retain
+`allow_tf32: false` for FP32 parity. Enable checkpointing explicitly when memory
+requires it.
+
+For GPU runs, point `--out` at node-local scratch, for example
+`--out /local/scratch/$USER/litl-gate-run`, and copy artifacts to shared storage
+afterward. NFS checkpoint writes can stall between steps even when recorded step
+durations look healthy.
+
 ## Checks
 
 ```bash
@@ -120,7 +147,7 @@ that do not require HF execution. The opt-in Torch job (`workflow_dispatch` with
 `run_torch_tests=true`) runs the full suite, including offline smoke,
 frozen-generator weights, and bit-exact resume checks.
 
-See [FIDELITY](docs/FIDELITY.md) for planned upstream parity and deliberate
+See [FIDELITY](docs/FIDELITY.md) for upstream parity evidence and deliberate
 framework deviations. See [DESIGN](docs/DESIGN.md), [LADDER](docs/LADDER.md), and
 [PROGRESS](docs/PROGRESS.md) for invariants, scope, and verification evidence.
 
@@ -140,11 +167,95 @@ Plugins request grouped evaluations through
 tuples and may append the generated batch with `include_generated=True`.
 Learners return ordered `BatchLoss(loss_sum, n_tokens)` tuples per group;
 `.mean` is the token-weighted batch loss, and an empty group is `()`.
+Use `litl.core.token_weighted_mean(batches)` to reduce a nonempty group by
+`sum(loss_sum) / sum(n_tokens)`; it raises `ValueError` for an empty sequence.
 Epiplexity sums the token-weighted group loss drops. `StepEvent` v2 records
 these groups plus `measure_learner_flops`, `update_learner_flops`, and
 `persistent_learner_steps`; combined FLOPs propagate unknown (`None`) values.
 Cache and checkpoint records use schema v2. The CPU smoke uses `persistent`.
 
+`signal.params.eval_keys` selects named groups. A misspelling raises a concise
+domain error listing missing and available names; known names are checked before
+learner work. `EvalEvent.step` counts completed steps, so join an evaluation at
+step `N` with `StepEvent.step == N - 1`.
+
+## Reading samples
+
+`samples.parquet` includes a nullable UTF-8 `text` column alongside the existing
+tagged `payload`. Text is copied from a string `example.payload["text"]`; missing
+or non-string values become null. Standalone PyArrow scripts need no payload
+decoder to read it:
+
+```python
+import pyarrow.parquet as pq
+
+for row in pq.read_table("/tmp/litl-smoke-run/samples.parquet").to_pylist():
+    print(row["step"], row["text"], row["signal_value"])
+```
+
+`signal_value` is shared step credit: all generated examples in that step receive
+the same logged signal. It is not an individually measured example reward.
+Rewinding a resumed run preserves both text and tagged payloads for retained rows.
+Appending to an older sample file backfills `text` from its existing payloads.
+
+## Custom signals and hooks
+
+[examples/custom_signal_hook.py](examples/custom_signal_hook.py) is a runnable
+custom signal using grouped loss reduction and a read-only gradient-norm hook.
+After preparing the offline model above, run it with a fresh output directory:
+
+```bash
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false \
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+uv run --extra torch python examples/custom_signal_hook.py search \
+  recipes/epigen_smoke.yaml --set signal.type=custom_hook \
+  --out /tmp/litl-custom-hook-run
+```
+
+`HookSpec.factory()` returns a `TorchProbeHook` callback taking a
+`ProbeHookContext`, both from `litl.learners.hf`. Its backend-local context
+contains an isolated loss graph, parameters, and a dedicated random generator.
+Use `torch.autograd.grad(..., create_graph=True)`, detach results, and release
+graph/probe references in `finally`; never write weights or `.grad`, retain the
+context, or call `backward()`. Remove any handles in `finally` too. This example
+installs no handles. Retrieve the plain result from
+`artifacts.hook_results[hook_name]` and place it in `SignalResult.diagnostics`.
+Arbitrary derivative work makes total learner `flops=None`; use a step or wall
+time budget, since a total-FLOPs cap requires known compute.
+
+To package it externally, copy the example to `my_signal.py` next to this
+`pyproject.toml` and install the directory with `pip install -e /path/to/plugin`:
+
+```toml
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "litl-custom-hook"
+version = "0.1.0"
+dependencies = ["litl[torch]"]
+
+[project.entry-points."litl.signals"]
+custom_hook = "my_signal:GradientNormSignal"
+
+[tool.setuptools]
+py-modules = ["my_signal"]
+```
+
+The installed entry point makes `signal.type: custom_hook` discoverable by
+ordinary `litl search`. For local development without an entry point, this
+seven-line launcher registers the class explicitly and forwards CLI arguments:
+
+```python
+from litl.cli import main
+from litl.core.registry import PluginRegistry, SlotKind
+from my_signal import GradientNormSignal
+
+registry = PluginRegistry()
+registry.register(SlotKind.SIGNAL, "custom_hook", GradientNormSignal)
+raise SystemExit(main(registry=registry))
+```
 
 ## Post-hoc perplexity
 
@@ -197,4 +308,8 @@ Output is EvalEvent v1 JSONL, ordered by completed checkpoint step. FLOPs and wa
 time are copied from training checkpoint state; standalone checkpoints without
 run state report step 0, null FLOPs, and 0.0 seconds. `--out` is atomically replaced
 after all evaluations succeed; omit it for flushed stdout records. Checkpoint
-files are read-only. CPU verification does not imply live FineWeb or GPU results.
+files are read-only. With `--out`, an atomic `<out>.provenance.json` sidecar records
+the target, evaluator type, resolved configuration and its SHA-256, local dataset
+SHA-256 when applicable, and evaluated checkpoint paths/completed steps. Invalid
+configuration or a leaking offset creates neither output nor provenance. CPU
+verification does not imply live FineWeb or GPU results.

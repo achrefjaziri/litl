@@ -462,6 +462,61 @@ def test_observer_rewind_atomically_drops_future_rows(
     _assert_no_tmp(tmp_path)
 
 
+@pytest.mark.parametrize("completed_steps", [0, 1, 2])
+def test_samples_plain_nullable_text_preserves_payload_through_rewind(
+    tmp_path: Path, completed_steps: int
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from litl.core.observers import JsonlObserver
+
+    payloads: list[dict[str, Any]] = [
+        {"text": "héllo 世界 🌱\nsecond line", "token_ids": [1, 2, 3]},
+        {"text": "", "values": (1, 2)},
+        {"messages": [{"role": "user", "content": "keep this payload"}]},
+        {"text": None},
+        {"text": 42},
+        {"text": b"bytes are not plain text"},
+    ]
+    examples = tuple(
+        Example(f"text-{index}", payload, Provenance("test", index))
+        for index, payload in enumerate(payloads)
+    )
+    expected_text = [payloads[0]["text"], "", None, None, None, None]
+    observer = JsonlObserver(tmp_path, sample_log_every=1)
+    observer.on_run_start({})
+    try:
+        for step in range(2):
+            observer.record_samples(step, examples, SignalResult(0.5))
+        table = pq.read_table(tmp_path / "samples.parquet")
+        assert "text" in table.column_names, "samples.parquet needs a plain text column"
+        assert table.schema.field("text").type == pa.string()
+        assert table.schema.field("text").nullable
+        assert table.column("text").to_pylist() == expected_text * 2
+        original_rows = table.to_pylist()
+        for row, example in zip(original_rows, examples * 2, strict=True):
+            assert row["payload"] == dumps_plain(example.payload)
+            assert loads_plain(row["payload"]) == example.payload
+
+        observer.rewind(completed_steps)
+        retained = pq.read_table(tmp_path / "samples.parquet")
+        assert retained.schema == table.schema
+        assert retained.to_pylist() == [
+            row for row in original_rows if row["step"] < completed_steps
+        ]
+        observer.record_samples(completed_steps, examples, SignalResult(0.75))
+        appended = pq.read_table(tmp_path / "samples.parquet").to_pylist()
+        assert appended[: len(retained)] == retained.to_pylist()
+        assert [row["text"] for row in appended[-len(examples) :]] == expected_text
+        assert [row["payload"] for row in appended[-len(examples) :]] == [
+            dumps_plain(example.payload) for example in examples
+        ]
+    finally:
+        observer.on_run_end({})
+    _assert_no_tmp(tmp_path)
+
+
 class MockConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -935,6 +990,66 @@ def _step_lines(root: Path) -> list[bytes]:
         for line in (root / "events.jsonl").read_bytes().splitlines()
         if json.loads(line)["event_type"] == "step"
     ]
+
+
+@pytest.mark.parametrize("plan", ["rollback", "persistent", "measure_then_persist"])
+def test_missing_signal_eval_keys_fail_before_learner_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plan: str
+) -> None:
+    from litl.signals.epiplexity import EpiplexitySignal, EpiplexitySignalConfig
+
+    harness = _harness(tmp_path, config=BudgetConfig(max_steps=1))
+    _set_learner_plan(harness, plan)
+    config = EpiplexitySignalConfig(eval_keys=("buffr",))
+    harness.driver.signal = EpiplexitySignal(config)
+    data = harness.driver.recipe.model_dump()
+    data["signal"] = {"type": "epiplexity", "params": config.model_dump()}
+    harness.driver.recipe = RecipeConfig.model_validate(data)
+    # Keep the mock's unintended training path backend-free on the red baseline.
+    monkeypatch.setattr(sys.modules[__name__], "_random_draw", lambda: 0.0)
+    before_weights = harness.learner.weights.copy()
+    with pytest.raises(RecipeValidationError) as error:
+        harness.driver.run()
+    message = str(error.value)
+    for key in ("buffr", "buffer", "fixed"):
+        assert key in message
+    assert harness.learner.calls == []
+    np.testing.assert_array_equal(harness.learner.weights, before_weights)
+    assert harness.budget.steps == 0
+    assert harness.optimizer.tells == []
+    assert harness.observer.events == []
+
+
+@pytest.mark.parametrize("interrupt_at", [0, 3])
+def test_keyboard_interrupt_preserves_last_committed_checkpoint_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt_at: int
+) -> None:
+    harness = _harness(tmp_path, checkpoint_every=2)
+    original_ask = harness.optimizer.ask
+    files_at_interrupt: dict[str, bytes] = {}
+
+    def interrupt(ctx: LoopContext) -> GenerationSpec:
+        if ctx.step == interrupt_at:
+            files_at_interrupt.update(_run_files(tmp_path))
+            raise KeyboardInterrupt
+        return original_ask(ctx)
+
+    monkeypatch.setattr(harness.optimizer, "ask", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        harness.driver.run()
+    expected_checkpoint = (
+        None if interrupt_at == 0 else tmp_path / "checkpoints" / "step_000002"
+    )
+    assert harness.driver.last_checkpoint == expected_checkpoint
+    assert harness.budget.steps == interrupt_at
+    assert len(harness.observer.ends) == 1
+    assert harness.observer.ends[0]["completed_steps"] == interrupt_at
+    assert harness.observer.ends[0]["last_checkpoint"] == expected_checkpoint
+    assert _run_files(tmp_path) == files_at_interrupt
+    if expected_checkpoint is not None:
+        state = json.loads((expected_checkpoint / "state.json").read_text())
+        assert state["completed_steps"] == 2
+    _assert_no_tmp(tmp_path)
 
 
 def test_six_step_order_ownership_accounting_and_atomic_checkpoints(

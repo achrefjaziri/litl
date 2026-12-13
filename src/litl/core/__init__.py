@@ -47,6 +47,7 @@ from litl.core.interfaces import (
     UpdateDirective,
     UpdateResult,
     WeightUpdate,
+    token_weighted_mean,
 )
 from litl.core.registry import (
     PluginRegistry,
@@ -97,4 +98,5 @@ __all__ = [
     "UpdateResult",
     "WeightUpdate",
     "default_registry",
+    "token_weighted_mean",
 ]

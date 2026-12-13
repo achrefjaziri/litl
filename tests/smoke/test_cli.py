@@ -8,6 +8,7 @@ SystemExit(2), and help exits 0. No production Step 7 code is supplied here.
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib
 import inspect
 import json
@@ -777,6 +778,7 @@ def test_cli_five_step_search_writes_artifacts_and_instantiates_typed_plugins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured_observers: bool
 ) -> None:
     cli = importlib.import_module("litl.cli")
+    import pyarrow as pa
     import pyarrow.parquet as pq
 
     registry = _registry(monkeypatch)
@@ -813,13 +815,18 @@ def test_cli_five_step_search_writes_artifacts_and_instantiates_typed_plugins(
     assert len(store) == 10
     assert (run_dir / "cache" / "index.json").is_file()
     corpus = {row["id"]: row for row in _expected_rows()}
-    samples = pq.read_table(run_dir / "samples.parquet").to_pylist()
+    sample_table = pq.read_table(run_dir / "samples.parquet")
+    assert "text" in sample_table.column_names, "Samples need a plain text column"
+    assert sample_table.schema.field("text").type == pa.string()
+    assert sample_table.schema.field("text").nullable
+    samples = sample_table.to_pylist()
     assert [row["step"] for row in samples] == [1, 1, 3, 3]
     for row in samples:
         assert row["example_id"] in events[row["step"]]["generated_ids"]
         payload = loads_plain(row["payload"])
         original = corpus[payload["corpus_id"]]
         assert payload["text"] == original["text"]
+        assert row["text"] == original["text"]
         assert payload["domain"] == original["domain"]
         assert row["example_id"] == original["id"]
         assert row["source"] == "smoke-corpus"
@@ -995,6 +1002,129 @@ def test_cli_errors_return_one_and_explain_on_stderr(
     assert "Traceback" not in error
 
 
+def test_cli_eval_key_typo_is_one_line_and_precedes_learner_training(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from litl.signals.epiplexity import EpiplexitySignal
+
+    cli = importlib.import_module("litl.cli")
+    registry = _registry(monkeypatch)
+    registry.register(SlotKind.SIGNAL, "epiplexity", EpiplexitySignal)
+    data = _recipe_data()
+    data["signal"] = {"type": "epiplexity"}
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(yaml.safe_dump(data), encoding="utf-8")
+    output = tmp_path / "run"
+    training_calls: list[int] = []
+    original_train = StatefulLearner.train_step
+
+    def train(self: StatefulLearner, *args: Any, **kwargs: Any) -> ProbeArtifacts:
+        training_calls.append(self.completed_steps)
+        return original_train(self, *args, **kwargs)
+
+    monkeypatch.setattr(StatefulLearner, "train_step", train)
+    try:
+        status = cli.main(
+            [
+                "search",
+                str(recipe),
+                "--out",
+                str(output),
+                "--set",
+                'signal.params.eval_keys=["buffr"]',
+            ],
+            registry=registry,
+        )
+    except ValueError as error:
+        pytest.fail(
+            f"eval_keys typo escaped the CLI domain-error handler: {error}",
+            pytrace=False,
+        )
+    assert status == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("litl:")
+    assert len(captured.err.splitlines()) == 1
+    assert "Traceback" not in captured.err
+    assert "buffr" in captured.err and "buffer" in captured.err
+    # SequentialOptimizer announces its buffer group before any learner work.
+    assert training_calls == []
+    assert not list(output.rglob("*.tmp"))
+    assert not list((output / "checkpoints").glob("step_*"))
+
+
+def test_cli_search_success_prints_one_line_with_steps_run_and_last_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli = importlib.import_module("litl.cli")
+    registry = _registry(monkeypatch)
+    recipe = _write_recipe(tmp_path)
+    output = tmp_path / "run"
+    assert (
+        cli.main(["search", str(recipe), "--out", str(output)], registry=registry) == 0
+    )
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert len(captured.out.splitlines()) == 1
+    assert re.search(
+        r"(?i)(\b5\s+(?:completed\s+)?steps?\b|"
+        r"\b(?:completed(?:[ _-]steps?)?|steps?)\s*[:=]?\s*5\b)",
+        captured.out,
+    )
+    assert str(output) in captured.out
+    assert str(output / "checkpoints" / "step_000004") in captured.out
+
+
+@pytest.mark.parametrize("interrupt_after", [0, 3])
+def test_cli_search_keyboard_interrupt_returns_130_and_names_committed_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    interrupt_after: int,
+) -> None:
+    cli = importlib.import_module("litl.cli")
+    registry = _registry(monkeypatch)
+    recipe = _write_recipe(tmp_path)
+    output = tmp_path / "run"
+    calls = 0
+    original_train = StatefulLearner.train_step
+
+    def train(self: StatefulLearner, *args: Any, **kwargs: Any) -> ProbeArtifacts:
+        nonlocal calls
+        if calls == interrupt_after:
+            raise KeyboardInterrupt
+        calls += 1
+        return original_train(self, *args, **kwargs)
+
+    monkeypatch.setattr(StatefulLearner, "train_step", train)
+    try:
+        status = cli.main(
+            ["search", str(recipe), "--out", str(output)], registry=registry
+        )
+    except KeyboardInterrupt:
+        pytest.fail(
+            "litl search must handle KeyboardInterrupt and return 130", pytrace=False
+        )
+    assert status == 130
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert len(captured.err.splitlines()) == 1
+    assert "Traceback" not in captured.err
+    assert "interrupt" in captured.err.lower()
+    if interrupt_after:
+        checkpoint = output / "checkpoints" / "step_000002"
+        assert (checkpoint / "state.json").is_file()
+        assert str(checkpoint) in captured.err
+        assert "step_000004" not in captured.err
+    else:
+        assert re.search(r"(?i)(none|no\b.*checkpoint)", captured.err)
+    assert not list(output.rglob("*.tmp"))
+
+
 @pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
 @pytest.mark.parametrize("via_override", [False, True])
 @pytest.mark.parametrize(
@@ -1125,10 +1255,15 @@ def test_cli_resume_preflight_rejects_without_touching_run_files(
     error = capsys.readouterr().err
     assert expected in error
     assert "Traceback" not in error
+    assert error.startswith("litl:") and len(error.splitlines()) == 1
     assert _run_files(output) == before
     assert len(RecordingObserver.instances) == observers_before
     assert not (tmp_path / "different").exists()
     assert not StatefulLearner.restored_paths
+    if failure == "seed":
+        assert "loop.seed" in error
+    elif failure == "params":
+        assert "signal.params.scale" in error
 
 
 def test_cli_resume_appends_history_and_passes_original_manifest_to_observers(
@@ -1770,6 +1905,7 @@ raise SystemExit(status)
     assert result.returncode == 1, result.stdout + result.stderr
     assert result.stdout == ""
     assert not output.exists()
+    assert not output.with_name(output.name + ".provenance.json").exists()
     assert list(checkpoint.iterdir()) == []
     assert "Traceback" not in result.stderr
     assert len(result.stderr.strip().splitlines()) == 1
@@ -1816,6 +1952,161 @@ def _write_local_eval_config(tmp_path: Path, model: Path) -> Path:
         encoding="utf-8",
     )
     return config
+
+
+@pytest.mark.parametrize("target_kind", ["run", "checkpoint", "standalone"])
+def test_cli_eval_writes_atomic_provenance_with_resolved_config_and_local_hashes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target_kind: str,
+) -> None:
+    from litl.evaluators.hf import (
+        HFPerplexityEvaluator,
+        HFPerplexityEvaluatorConfig,
+    )
+
+    cli = importlib.import_module("litl.cli")
+    registry = _registry(monkeypatch)
+    registry.register(SlotKind.EVALUATOR, "hf_perplexity", HFPerplexityEvaluator)
+    run = tmp_path / "run"
+    recipe = _write_recipe(tmp_path)
+    assert cli.main(["search", str(recipe), "--out", str(run)], registry=registry) == 0
+    checkpoints = [run / "checkpoints" / f"step_{step:06d}" for step in (2, 4)]
+    model = tmp_path / "standalone"
+    model.mkdir()
+    if target_kind == "run":
+        target, expected_paths, expected_steps = run, checkpoints, [2, 4]
+    elif target_kind == "checkpoint":
+        target, expected_paths, expected_steps = checkpoints[1], checkpoints[1:], [4]
+    else:
+        target, expected_paths, expected_steps = model, [model], [0]
+    before = _run_files(target)
+    config = _write_local_eval_config(tmp_path, model)
+    output = tmp_path / "results" / "eval.jsonl"
+    sidecar = output.with_name(output.name + ".provenance.json")
+    evaluated: list[Path] = []
+
+    def evaluate(
+        self: HFPerplexityEvaluator, checkpoint: CheckpointRef
+    ) -> dict[str, float]:
+        # Exercise the actual CLI/config path without loading optional ML backends.
+        assert not output.exists() and not sidecar.exists()
+        evaluated.append(checkpoint.path)
+        return {"loss": 0.5}
+
+    monkeypatch.setattr(HFPerplexityEvaluator, "evaluate", evaluate)
+    original_replace = os.replace
+    replacements: list[Path] = []
+
+    def replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        source, destination = Path(src), Path(dst)
+        if destination in (output, sidecar):
+            assert source.is_file() and source != destination
+            assert source.parent == destination.parent
+            assert evaluated == expected_paths
+            if destination == sidecar:
+                assert _strict_json(source)["schema_version"] == 1
+            replacements.append(destination)
+        original_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace)
+    assert (
+        cli.main(
+            [
+                "eval",
+                str(target),
+                "--config",
+                str(config),
+                "--out",
+                str(output),
+                "--set",
+                "eval_micro_batch=3",
+            ],
+            registry=registry,
+        )
+        == 0
+    )
+    assert output.is_file()
+    events = [json.loads(line) for line in output.read_text().splitlines()]
+    assert [event["step"] for event in events] == expected_steps
+    assert sidecar.is_file(), "litl eval needs an adjacent provenance sidecar"
+    provenance = _strict_json(sidecar)
+    assert provenance["schema_version"] == 1
+    assert provenance["target"] == str(target)
+    assert provenance["evaluator_type"] == "hf_perplexity"
+    data = yaml.safe_load(config.read_text(encoding="utf-8"))
+    data["eval_micro_batch"] = 3
+    resolved = HFPerplexityEvaluatorConfig.model_validate(data).model_dump(mode="json")
+    assert provenance["resolved_config"] == resolved
+    canonical = json.dumps(resolved, sort_keys=True, separators=(",", ":"))
+    assert provenance["config_sha256"] == hashlib.sha256(canonical.encode()).hexdigest()
+    assert (
+        provenance["dataset_sha256"]
+        == hashlib.sha256(Path(resolved["dataset_path"]).read_bytes()).hexdigest()
+    )
+    assert provenance["checkpoints"] == [
+        {"path": str(path), "step": step}
+        for path, step in zip(expected_paths, expected_steps, strict=True)
+    ]
+    assert sorted(replacements) == sorted([output, sidecar])
+    assert {path.name for path in output.parent.iterdir()} == {
+        output.name,
+        sidecar.name,
+    }
+    assert _run_files(target) == before
+
+
+@pytest.mark.parametrize(
+    "override,diagnostic",
+    [("eval_tokens=0", "eval_tokens"), ("eval_offset=0", "real_train_tokens")],
+)
+def test_cli_eval_invalid_config_leaves_no_output_or_provenance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    override: str,
+    diagnostic: str,
+) -> None:
+    from litl.evaluators.hf import HFPerplexityEvaluator
+
+    cli = importlib.import_module("litl.cli")
+    registry = _registry(monkeypatch)
+    registry.register(SlotKind.EVALUATOR, "hf_perplexity", HFPerplexityEvaluator)
+    target = tmp_path / "checkpoint"
+    target.mkdir()
+    config = _write_local_eval_config(tmp_path, target)
+    output = tmp_path / "results" / "eval.jsonl"
+
+    def unexpected_evaluation(
+        self: HFPerplexityEvaluator, checkpoint: CheckpointRef
+    ) -> dict[str, float]:
+        pytest.fail("Invalid evaluator config must fail before model evaluation")
+
+    monkeypatch.setattr(HFPerplexityEvaluator, "evaluate", unexpected_evaluation)
+    assert (
+        cli.main(
+            [
+                "eval",
+                str(target),
+                "--config",
+                str(config),
+                "--out",
+                str(output),
+                "--set",
+                override,
+            ],
+            registry=registry,
+        )
+        == 1
+    )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("litl:")
+    assert len(captured.err.splitlines()) == 1
+    assert diagnostic in captured.err and "Traceback" not in captured.err
+    assert not output.exists()
+    assert not output.with_name(output.name + ".provenance.json").exists()
+    assert not output.parent.exists()
 
 
 def _read_eval_events(path: Path) -> list[EvalEvent]:

@@ -1,6 +1,16 @@
 # litl — Progress
 
+- [x] Step 12.5 — **COMPLETE**. All Pass A assertions are preserved; the UX fixes,
+  public group reducer/hook contracts, scoped TF32, 124M checkpointing defaults,
+  and runnable external-plugin example are verified. All three required gates
+  exited 0. **Step 12 is COMPLETE** within the recorded GPU evidence scope,
+  unblocking **Step 13 (EpiSelect)**. No later algorithm or commit is included.
+
 Only verified work is complete. Step 0 was verified with `uv sync --all-groups && make check` (Ruff lint/format, strict mypy, and pytest all passed). Later GPU gates require their recorded evidence; scaffold checks do not satisfy them.
+
+Earlier verification notes retain their status at the time they were written.
+The Step 12 / 12.5 entry below supersedes their pending-GPU statements and records
+the current acceptance scope.
 
 - [x] Step 0 — Repository scaffold, control docs, guardrails, and typing overrides (verified).
   - Reverified with Ruff `E/F/I/UP/B`, strict pytest markers, generated-ID handoff, and nullable FLOPs documentation.
@@ -81,9 +91,11 @@ Only verified work is complete. Step 0 was verified with `uv sync --all-groups &
   - Verification attempted with Pass A test bytes unchanged: Torch-free `make check` passed Ruff/format and strict mypy, then reported 980 passed, 1 failed, 173 deselected (39.55s). Torch/Transformers/safetensors absence was explicitly checked. `uv run --frozen --extra torch env UV_NO_SYNC=1 make check-torch` passed the same static gates, then reported 1,153 passed and 1 failed (431.98s), including passing HF numerical/rollback/snapshot tests and all seven smoke cases.
   - Both gates are blocked by the same stale Pass A assertion in `test_loop_accepts_positive_intervals_and_optional_sample_logging`: it still expects `LoopConfig.model_validate({})` to fail for the former required batch size. The migrated schema/default tests require that empty configuration to succeed. Approval requested to replace only this obsolete rejection input with `{"batch_size": 1}`, preserving removed-field rejection coverage. Do not mark Phase 0 verified until that conflict is resolved and both gates exit 0.
   - The initial focused run exposed two per-example evaluation differences of 1.11e-6 against the unchanged 1e-6 tolerance. Accumulating FP32 token losses in FP64 resolved them; all 20 targeted reduction/config cases and all 165 HF learner cases in the full gate passed. No test threshold was relaxed.
-- [ ] Step 12 — M2.5: 20–50-step upstream fidelity comparison, then 4-GPU health soak.
-- [ ] Step 13 — MixtureSource and UCBBanditOptimizer.
-- [ ] Step 14 — EpiSelectOptimizer; mandatory upstream-default verification first.
+- [x] Step 12 — **COMPLETE**: controlled CUDA parity, 4×1-GPU health soak,
+  isolated resume evidence, external dogfooding and Step 12.5 fixes accepted.
+- [ ] Step 13 — EpiSelectOptimizer, **UNBLOCKED** by the Step 12.5 handoff; requires
+  upstream-default verification before implementation. This replaces the older
+  Step 14 label in LADDER; MixtureSource/UCBBanditOptimizer remain deferred.
 - [ ] Step 15a — VLLMSource adapter.
 - [ ] Step 15b — DistilabelSource adapter; verify installed signature first.
 - [ ] Step 15c — DataDreamerSource adapter; verify installed signature first.
@@ -207,3 +219,70 @@ Only verified work is complete. Step 0 was verified with `uv sync --all-groups &
     `/tmp/litl-commit5-pass-b-targeted.log`, `/tmp/litl-commit5-extra-checks.log`,
     and `/tmp/litl-commit5-cli-extra-checks.log`. No GPU dogfooding or new
     distributed/long-run fidelity claim. `git diff --check` passes; no commit.
+
+- [x] Step 12 / 12.5 — **COMPLETE**: GPU evidence acceptance and dogfooding fixes.
+  - Verified the recorded 25-step controlled CUDA packet at litl `e99c4c9`
+    against upstream `473ee8cc8eca16db28e16a4a06f362bfda18dff6`: maximum reward
+    difference **3.66e-7**, paired FineWeb perplexity difference **9.37e-10**.
+    The declared absolute tolerance was **1e-4** (rtol 0); the optional stricter
+    1e-5 learner-weight diagnostic did not pass. See [FIDELITY](FIDELITY.md)
+    for pinned weights/dataset, exact scope and artifact links.
+  - The **500-step 4×1-GPU soak** completed with **0.00 MiB allocated/reserved
+    VRAM drift across all three litl arms** after warm-up, finite rewards, and
+    **42/42 FineWeb evaluations**. Process-local allocator health is supported;
+    externally observed GPU workloads prevent isolated throughput claims.
+  - The isolated CUDA resume packet at `e99c4c9` reports **0 / 0 maximum
+    absolute / relative difference, bit-exact across Parts A, B and C**:
+    immediate checkpoint restoration, deterministic 4 versus 2+2 steps, and
+    independent default-CUDA continuations from a shared checkpoint. The reduced
+    workload used batch 8, 64 generated tokens, 4 probe steps, and 2 replay
+    batches. B/C exclude elapsed time, random shard filenames and ambient global
+    RNG snapshots; A excludes none of its requested state. It did not rerun
+    the original failed 20 versus 10+10 comparison. The original report's
+    profiling/performance-isolation failures remain recorded; this acceptance
+    combines the supplied evidence without changing that historical verdict.
+  - External-researcher dogfooding completed four CPU workflows. Step 12.5 fixes
+    F01/F02/F03/F04/F08/F09/F12/F14: public BatchLoss reduction and hook/indexing
+    docs, early eval-key domain errors, plain sample text with tagged payload
+    and rewind retained, atomic evaluation provenance, resume field differences,
+    and concise completion/SIGINT output. Both HF roles scope strict opt-in
+    TF32 with finally-based restoration; 124M gate/full defaults disable
+    gradient checkpointing and TF32. Cache/recipe identity includes both knobs.
+  - The runnable `examples/custom_signal_hook.py` uses read-only derivative
+    hooks and `token_weighted_mean`; its offline four-step run exited **0**,
+    produced finite gradient diagnostics, retained unknown learner FLOPs, and
+    committed `step_000004` in `/tmp/litl-custom-hook-step125-demo-20261213`.
+    README includes external entry points, the seven-line launcher, shared
+    step-credit semantics, timer windows, and node-local output guidance.
+  - All seven Step 12.5 Pass A test files are preserved byte-for-byte. The
+    existing CPU fidelity fixture explicitly enables gradient checkpointing,
+    retaining every assertion and its intended checkpointing coverage after
+    the GPU recipe default changes. No later algorithm or commit is included.
+  - All three final gates exited **0**:
+    - Torch-free `make check`: **1,246 passed, 299 deselected (55.56s)**. Used
+      `UV_PROJECT_ENVIRONMENT=/tmp/litl-commit2-core-venv`, `UV_NO_SYNC=1`, and
+      a separate mypy cache; explicitly confirmed Torch, Transformers,
+      safetensors and datasets absent.
+    - `uv run --frozen --extra torch env UV_NO_SYNC=1 make check-torch`:
+      **1,533 passed, 12 skipped (788.85s)**. The 12 opt-in upstream cases are
+      covered by the separate gate below.
+    - `LITL_UPSTREAM_EPIGEN_DIR=/tmp/litl-step10-epigen-upstream uv run --frozen
+      --extra torch env UV_NO_SYNC=1 pytest -m upstream`: **12 passed,
+      1,533 deselected, 1 dependency deprecation warning (40.08s)**. The
+      upstream checkout is clean and pinned to
+      `473ee8cc8eca16db28e16a4a06f362bfda18dff6`.
+    - Both make gates passed Ruff, formatting (**54 files**) and strict mypy
+      (**45 source/test files**). The example also passed standalone strict
+      mypy. Final logs: `/tmp/litl-step125-passb-core.log`,
+      `/tmp/litl-step125-passb-torch.log`, and
+      `/tmp/litl-step125-passb-upstream.log`.
+  - The first full Torch run reported **1 failed, 1,532 passed, 12 skipped
+    (895.07s)**: the backend-free signal import subprocess hit its existing
+    10-second guard. The unchanged test passed alone in **0.32s**, and the
+    unchanged full gate then passed above. No assertion or timeout was relaxed.
+    The initial result remains in `/tmp/litl-step125-passb-torch-first.log`.
+  - Targeted HF source/learner/recipe verification passed **352 tests (125.91s)**.
+    Existing sample files without `text` are backfilled on append while keeping
+    tagged payload strings intact. Sample/rewind regressions and manual legacy
+    append/rewind checks pass; malformed legacy payloads leave original Parquet
+    bytes unchanged. Final Pass A checksum and `git diff --check` audits pass.

@@ -17,7 +17,8 @@ source:
       top_k: 0
     stop_on_eos: false
     objective: epigen_upstream
-    gradient_checkpointing: true
+    gradient_checkpointing: false
+    allow_tf32: false
 learner:
   type: hf
   params:
@@ -29,7 +30,8 @@ learner:
     max_grad_norm: 1.0
     sequence_view: completion_only
     eval_micro_batch: 32
-    gradient_checkpointing: true
+    gradient_checkpointing: false
+    allow_tf32: false
 signal:
   type: epiplexity
   params:

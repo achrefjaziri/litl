@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from litl.core.errors import LitlError, RecipeValidationError
 from litl.core.interfaces import ArtifactRequest, BatchLoss, LoopContext, ProbeArtifacts
 from litl.signals.epiplexity import EpiplexitySignal, EpiplexitySignalConfig
 from litl.testing import SignalContractTests
@@ -122,23 +123,56 @@ def test_buffer_scope_ignores_validation_loss_changes() -> None:
 
 
 @pytest.mark.parametrize(
-    "pre,post",
+    "pre,post,error_type",
     [
-        ({}, {}),
-        ({"val": 3.0}, {"val": 1.0}),
-        ({"buffr": 3.0}, {"buffr": 1.0}),
-        ({"buffer": 3.0}, {}),
-        ({}, {"buffer": 1.0}),
+        ({}, {}, RecipeValidationError),
+        ({"val": 3.0}, {"val": 1.0}, RecipeValidationError),
+        ({"buffr": 3.0}, {"buffr": 1.0}, RecipeValidationError),
+        ({"buffer": 3.0}, {}, ValueError),
+        ({}, {"buffer": 1.0}, ValueError),
     ],
 )
 def test_absent_selected_buffer_key_fails_loudly(
-    pre: dict[str, float], post: dict[str, float]
+    pre: dict[str, float], post: dict[str, float], error_type: type[Exception]
 ) -> None:
     signal = EpiplexitySignal.from_config(
         EpiplexitySignalConfig.model_validate({"eval_keys": ("buffer",)})
     )
-    with pytest.raises(ValueError, match="buffer|keys"):
+    with pytest.raises(error_type, match="buffer|keys"):
         signal.compute(_artifacts(pre_eval_losses=pre, post_eval_losses=post), CONTEXT)
+
+
+@pytest.mark.parametrize("reduction", ["key_sum", "batch_mean_pooled"])
+@pytest.mark.parametrize(
+    "eval_keys,available_keys",
+    [
+        (("buffr",), ("buffer",)),
+        (("buffr", "held_otu"), ("buffer", "held_out")),
+        (("buffer", "held_otu"), ("buffer", "held_out")),
+    ],
+)
+def test_missing_selected_keys_raise_domain_error_listing_missing_and_available(
+    reduction: str, eval_keys: tuple[str, ...], available_keys: tuple[str, ...]
+) -> None:
+    signal = EpiplexitySignal.from_config(
+        EpiplexitySignalConfig.model_validate(
+            {"eval_keys": eval_keys, "reduction": reduction}
+        )
+    )
+    artifacts = _artifacts(
+        pre_eval_losses={key: 3.0 for key in available_keys},
+        post_eval_losses={key: 1.0 for key in available_keys},
+    )
+    original = deepcopy(artifacts)
+    with pytest.raises(RecipeValidationError) as caught:
+        signal.compute(artifacts, CONTEXT)
+    assert isinstance(caught.value, LitlError)
+    message = str(caught.value)
+    for key in set(eval_keys) - set(available_keys):
+        assert key in message, f"Missing selected key {key!r} must be identified"
+    for key in available_keys:
+        assert key in message, f"Available key {key!r} must be listed"
+    assert artifacts == original
 
 
 @pytest.mark.parametrize(

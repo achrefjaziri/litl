@@ -25,7 +25,7 @@ a total-FLOPs cap. Durations use seconds; steps and token counts are nonnegative
 """
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -67,6 +67,7 @@ __all__ = [
     "UpdateDirective",
     "UpdateResult",
     "WeightUpdate",
+    "token_weighted_mean",
 ]
 
 
@@ -120,6 +121,23 @@ class BatchLoss:
     def mean(self) -> float:
         """Return the token-weighted batch mean."""
         return self.loss_sum / self.n_tokens
+
+
+def token_weighted_mean(batches: Sequence[BatchLoss]) -> float:
+    """Reduce a group by total loss divided by its total valid-target count.
+
+    Raises:
+        ValueError: batches is not a nonempty sequence of BatchLoss records.
+    """
+    if (
+        not isinstance(batches, Sequence)
+        or not batches
+        or any(not isinstance(batch, BatchLoss) for batch in batches)
+    ):
+        raise ValueError("batches must be a nonempty sequence of BatchLoss records")
+    return sum(batch.loss_sum for batch in batches) / sum(
+        batch.n_tokens for batch in batches
+    )
 
 
 @dataclass(frozen=True)
@@ -340,6 +358,13 @@ class LoopContext:
 class HookSpec:
     """Lazy, read-only research hook identified by name, version, and config_hash.
 
+    The calling convention is factory() -> callback(ctx). For the HF learner,
+    see litl.learners.hf.ProbeHookContext and litl.learners.hf.TorchProbeHook.
+    A callback returns a detached finite Python float, stored at
+    ProbeArtifacts.hook_results[spec.name] (hook_results[name] for name=spec.name).
+    Arbitrary derivative hooks keep ProbeArtifacts.flops = None because their
+    compute cost is unknown, even when train_flops and eval_flops are known.
+
     The factory is not hashed; changing hook semantics requires a new identity.
     Learners give hooks a dedicated torch.Generator stream. Derivative hooks use
     torch.autograd.grad(..., create_graph=True), never backward(); retain_graph=True
@@ -454,7 +479,11 @@ class StepEvent:
 
 @dataclass(frozen=True)
 class EvalEvent:
-    """Read-only evaluation telemetry at a zero-based loop step.
+    """Read-only evaluation telemetry indexed by completed steps.
+
+    step matches the checkpoint count: join EvalEvent.step to StepEvent.step + 1,
+    since StepEvent.step is zero-based (step 9 joins evaluation/checkpoint 10).
+    A standalone checkpoint without recorded training state uses step 0.
 
     cumulative_flops is the run total or None when unknown; 0.0 is known zero.
     wall_clock_seconds is elapsed run time in seconds. Metrics are finite scalars.

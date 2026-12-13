@@ -14,7 +14,8 @@ import math
 import os
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -42,6 +43,19 @@ if TYPE_CHECKING:
     from torch.optim import AdamW  # type: ignore[import-not-found, unused-ignore]
 
 __all__ = ["HFSource", "HFSourceConfig"]
+
+
+@contextmanager
+def _scoped_tf32(enabled: bool) -> Iterator[None]:
+    """Apply one execution's matmul policy without leaking global backend state."""
+    import torch
+
+    previous = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = enabled
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
 
 
 def _tokenizer_fingerprint(tokenizer: Any) -> str:
@@ -100,6 +114,7 @@ class HFSourceConfig(BaseModel):
     stop_on_eos: bool = Field(default=True, strict=True)
     revision: str | None = None
     gradient_checkpointing: bool = Field(default=False, strict=True)
+    allow_tf32: bool = Field(default=False, strict=True)
 
     @field_validator("dtype", mode="before")
     @classmethod
@@ -315,7 +330,11 @@ class HFSource:
         output = None
         try:
             self._model.eval()
-            with torch.random.fork_rng(devices=devices), torch.no_grad():
+            with (
+                _scoped_tf32(self._config.allow_tf32),
+                torch.random.fork_rng(devices=devices),
+                torch.no_grad(),
+            ):
                 torch.default_generator.manual_seed(seed)
                 for device in devices:
                     torch.cuda.default_generators[device].manual_seed(seed)
@@ -560,7 +579,10 @@ class HFSource:
         )
         loss_sum, logprob_sum, token_count = 0.0, 0.0, 0
         try:
-            with torch.random.fork_rng(devices=devices):
+            with (
+                _scoped_tf32(self._config.allow_tf32),
+                torch.random.fork_rng(devices=devices),
+            ):
                 if upstream and update.seed is not None:
                     torch.default_generator.manual_seed(update.seed)
                     for device in devices:

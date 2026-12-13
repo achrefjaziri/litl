@@ -88,6 +88,36 @@ def _hash(value: Any) -> str:
     return hashlib.sha256(dumps_plain(value, canonical=True).encode()).hexdigest()
 
 
+def _recipe_differences(before: Any, after: Any, prefix: str = "") -> list[str]:
+    """Describe changed JSON recipe fields with stable, actionable dot paths."""
+    if isinstance(before, dict) and isinstance(after, dict):
+        changes = []
+        for key in sorted(before.keys() | after.keys()):
+            path = f"{prefix}.{key}" if prefix else key
+            if key not in before:
+                changes.append(f"{path}: <missing> -> {after[key]!r}")
+            elif key not in after:
+                changes.append(f"{path}: {before[key]!r} -> <missing>")
+            else:
+                changes.extend(_recipe_differences(before[key], after[key], path))
+        return changes
+    if (
+        isinstance(before, list)
+        and isinstance(after, list)
+        and len(before) == len(after)
+    ):
+        return [
+            change
+            for index, (old, new) in enumerate(zip(before, after, strict=True))
+            for change in _recipe_differences(old, new, f"{prefix}.{index}")
+        ]
+    return (
+        []
+        if _json_text(before) == _json_text(after)
+        else [f"{prefix}: {before!r} -> {after!r}"]
+    )
+
+
 def _capture_rng() -> dict[str, Any]:
     state = {"random": random.getstate(), "numpy": np.random.get_state(), "torch": None}
     if importlib.util.find_spec("torch") is not None:
@@ -466,6 +496,13 @@ class LoopDriver:
         collisions = self.eval_batches.keys() & spec.evals.keys()
         if collisions:
             raise ValueError(f"Evaluation group keys collide: {sorted(collisions)!r}")
+        selected = getattr(self.signal, "eval_keys", None)
+        available = self.eval_batches.keys() | spec.evals.keys()
+        if selected is not None and (missing := set(selected) - available):
+            raise RecipeValidationError(
+                f"Missing selected evaluation keys: {sorted(missing)!r}; "
+                f"available evaluation keys: {sorted(available)!r}"
+            )
         eval_batches = dict(self.eval_batches)
         for name, evaluation in spec.evals.items():
             eval_batches[name] = tuple(
@@ -676,9 +713,29 @@ class LoopDriver:
                 ):
                     raise ValueError(f"Checkpoint requires a SHA-256 {name}")
             if state["recipe_fingerprint"] != resolved.resume_fingerprint():
+                details = ""
+                manifest_path = self.run_dir / "manifest.json"
+                if manifest_path.is_file():
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    if (
+                        type(manifest) is not dict
+                        or manifest.get("schema_version") != 1
+                    ):
+                        raise ValueError("original manifest requires schema_version=1")
+                    _json_text(manifest)
+                    original = RecipeConfig.model_validate(manifest.get("recipe"))
+                    if manifest.get("canonical_hash") != original.canonical_hash():
+                        raise ValueError("original manifest recipe/hash do not match")
+                    if original.resume_fingerprint() != state["recipe_fingerprint"]:
+                        raise ValueError("original manifest does not match checkpoint")
+                    changes = _recipe_differences(
+                        original.model_dump(mode="json", exclude={"budget"}),
+                        resolved.model_dump(mode="json", exclude={"budget"}),
+                    )
+                    details = "; differences: " + "; ".join(changes)
                 raise RecipeValidationError(
                     "Checkpoint recipe does not match the current resolved recipe; "
-                    "non-budget changes require a new run"
+                    "non-budget changes require a new run" + details
                 )
             if isinstance(self.source, TrainableSource) != (
                 state["source_snapshot"] is not None

@@ -14,12 +14,14 @@ from typing import ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from litl.core.errors import RecipeValidationError
 from litl.core.interfaces import (
     ArtifactRequest,
     BatchLoss,
     LoopContext,
     ProbeArtifacts,
     SignalResult,
+    token_weighted_mean,
 )
 
 __all__ = ["EpiplexitySignal", "EpiplexitySignalConfig"]
@@ -45,11 +47,7 @@ def _group_mean(batches: tuple[BatchLoss, ...], name: str) -> float:
         raise ValueError(f"{name} must be a tuple of BatchLoss records")
     if not batches:
         return 0.0
-    return _finite(
-        sum(batch.loss_sum for batch in batches)
-        / sum(batch.n_tokens for batch in batches),
-        name,
-    )
+    return _finite(token_weighted_mean(batches), name)
 
 
 class EpiplexitySignalConfig(BaseModel):
@@ -84,6 +82,11 @@ class EpiplexitySignal:
     def __init__(self, config: EpiplexitySignalConfig) -> None:
         self._config = config
 
+    @property
+    def eval_keys(self) -> tuple[str, ...] | None:
+        """Return selected group names for validation before learner execution."""
+        return self._config.eval_keys
+
     @classmethod
     def from_config(cls, params: BaseModel) -> EpiplexitySignal:
         """Construct from the validated signal schema, rejecting other schemas."""
@@ -103,7 +106,8 @@ class EpiplexitySignal:
         """Return signed loss reduction and unit-spaced trapezoidal curve AUC.
 
         Matching empty evaluation maps or present empty groups yield zero
-        reward. Absent explicitly selected names fail loudly. A single training
+        reward. Absent explicitly selected names raise RecipeValidationError,
+        listing missing and available evaluation keys. A single training
         loss spans no interval and has zero AUC.
         Diagnostics copy the complete training curve into a plain list. Missing
         curves, mismatched maps, and non-finite inputs or results raise ValueError
@@ -119,8 +123,9 @@ class EpiplexitySignal:
         if self._config.eval_keys is not None:
             missing = set(self._config.eval_keys) - pre.keys()
             if missing:
-                raise ValueError(
-                    f"Missing selected evaluation keys: {sorted(missing)!r}"
+                raise RecipeValidationError(
+                    f"Missing selected evaluation keys: {sorted(missing)!r}; "
+                    f"available evaluation keys: {sorted(pre)!r}"
                 )
         curve = artifacts.train_loss_curve
         if type(curve) is not tuple or not curve:

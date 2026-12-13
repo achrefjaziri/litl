@@ -10,7 +10,13 @@ from typing import Any, ClassVar
 from pydantic import BaseModel, ConfigDict, Field
 
 from litl.core.interfaces import EvalEvent, Example, SignalResult, StepEvent
-from litl.core.store import _atomic_file, _atomic_write_bytes, _json_text, dumps_plain
+from litl.core.store import (
+    _atomic_file,
+    _atomic_write_bytes,
+    _json_text,
+    dumps_plain,
+    loads_plain,
+)
 
 __all__ = [
     "JsonlObserver",
@@ -100,6 +106,8 @@ class JsonlObserver:
 
         Disabled/off-interval calls do not write. The atomic Parquet replacement keeps
         step, ID, provenance, dumps_plain payload, and scalar signal_value per example.
+        A nullable UTF-8 text column exposes string payload text without decoding;
+        other payloads retain None. signal_value is shared step credit.
 
         Raises:
             ValueError: step is invalid or a logged signal is non-finite.
@@ -121,6 +129,7 @@ class JsonlObserver:
             ("source", pa.string()),
             ("seed", pa.int64()),
             ("payload", pa.string()),
+            ("text", pa.string()),
             ("signal_value", pa.float64()),
         ]
         schema = pa.schema(columns)
@@ -131,6 +140,9 @@ class JsonlObserver:
                 "source": example.provenance.source,
                 "seed": example.provenance.seed,
                 "payload": dumps_plain(example.payload),
+                "text": example.payload.get("text")
+                if isinstance(example.payload.get("text"), str)
+                else None,
                 "signal_value": signal.value,
             }
             for example in examples
@@ -139,7 +151,23 @@ class JsonlObserver:
         destination = self.run_dir / "samples.parquet"
         self.run_dir.mkdir(parents=True, exist_ok=True)
         if destination.exists():
-            table = pa.concat_tables([pq.read_table(destination), table])
+            recorded = pq.read_table(destination)
+            if "text" not in recorded.column_names:
+                texts: list[str | None] = []
+                for encoded in recorded.column("payload").to_pylist():
+                    if not isinstance(encoded, str):
+                        raise ValueError("Recorded sample payload must be a string")
+                    payload = loads_plain(encoded)
+                    if not isinstance(payload, dict):
+                        raise ValueError("Recorded sample payload must be a mapping")
+                    value = payload.get("text")
+                    texts.append(value if isinstance(value, str) else None)
+                recorded = recorded.add_column(
+                    schema.get_field_index("text"),
+                    schema.field("text"),
+                    pa.array(texts, type=pa.string()),
+                )
+            table = pa.concat_tables([recorded, table])
         with _atomic_file(destination) as temporary:
             pq.write_table(table, temporary)
 

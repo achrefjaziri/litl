@@ -47,7 +47,7 @@ from litl.core.interfaces import (
     ProbeArtifacts,
     RollbackOptimizerInit,
 )
-from litl.sources.hf import _tokenizer_fingerprint
+from litl.sources.hf import _scoped_tf32, _tokenizer_fingerprint
 
 if TYPE_CHECKING:
     # Optional Torch types are absent in core-only installs. The unused-ignore
@@ -132,6 +132,7 @@ class HFLearnerConfig(BaseModel):
     sequence_view: Literal["full", "completion_only"] = "full"
     revision: str | None = None
     gradient_checkpointing: bool = Field(default=False, strict=True)
+    allow_tf32: bool = Field(default=False, strict=True)
 
     @field_validator("dtype", mode="before")
     @classmethod
@@ -476,7 +477,7 @@ class HFLearner:
         Raises:
             ValueError: A batch is empty, malformed, too long, or has nonfinite loss.
         """
-        with self._isolated_rng():
+        with _scoped_tf32(self._config.allow_tf32), self._isolated_rng():
             return self._evaluate_rows(self._tokens(examples))
 
     @contextmanager
@@ -711,7 +712,7 @@ class HFLearner:
         train_flops = eval_flops = 0.0
         loss = None
         try:
-            with self._isolated_rng(seed):
+            with _scoped_tf32(self._config.allow_tf32), self._isolated_rng(seed):
                 if request.pre_eval_losses:
                     for name, batches in evaluation.items():
                         losses = []

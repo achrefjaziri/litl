@@ -50,7 +50,7 @@ def _search(args: argparse.Namespace, registry: PluginRegistry) -> int:
     from litl.core.config import RecipeConfig, load_recipe
     from litl.core.errors import RecipeValidationError
     from litl.core.interfaces import Learner, Observer, Optimizer, Signal, Source
-    from litl.core.loop import LoopDriver
+    from litl.core.loop import LoopDriver, _recipe_differences
     from litl.core.manifest import _git_state, write_manifest
     from litl.core.observers import JsonlObserver
     from litl.core.registry import SlotKind
@@ -118,12 +118,20 @@ def _search(args: argparse.Namespace, registry: PluginRegistry) -> int:
             if manifest.get("canonical_hash") != original_recipe.canonical_hash():
                 raise ValueError("original manifest recipe/hash do not match")
             if original_recipe.resume_fingerprint() != recipe.resume_fingerprint():
-                raise ValueError("original manifest has an incompatible recipe")
+                differences = _recipe_differences(
+                    original_recipe.model_dump(mode="json", exclude={"budget"}),
+                    recipe.model_dump(mode="json", exclude={"budget"}),
+                )
+                raise ValueError(
+                    "original manifest has an incompatible recipe; differences: "
+                    + "; ".join(differences)
+                )
         except (FileNotFoundError, TypeError, ValueError) as exc:
             raise RecipeValidationError(
                 f"Cannot resume without a valid original manifest at {manifest_path}: "
                 f"{exc}"
             ) from exc
+        args.last_checkpoint = checkpoint
         resume_record = _json_text(
             {
                 "resumed_from": str(checkpoint),
@@ -150,7 +158,17 @@ def _search(args: argparse.Namespace, registry: PluginRegistry) -> int:
         assert resume_record is not None
         with (run_dir / "resume_history.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(resume_record + "\n")
-    driver.run(resume_from=checkpoint, manifest=manifest)
+    try:
+        summary = driver.run(resume_from=checkpoint, manifest=manifest)
+    finally:
+        # main() owns the CLI interruption message; the driver owns checkpoints.
+        args.last_checkpoint = driver.last_checkpoint or checkpoint
+    message = (
+        f"litl: completed {summary.completed_steps} steps; "
+        f"stop_reason={summary.stop_reason}; run={run_dir}; "
+        f"last_checkpoint={summary.last_checkpoint}"
+    )
+    print(" ".join(message.splitlines()))
     return 0
 
 
@@ -231,7 +249,8 @@ def _eval_targets(target: Path) -> list[tuple[Path, int, float | None, float]]:
 
 
 def _eval(args: argparse.Namespace, registry: PluginRegistry) -> int:
-    """Validate flat evaluator parameters, then publish post-hoc EvalEvent JSONL."""
+    """Validate parameters, then atomically publish events and provenance files."""
+    import hashlib
     import math
     import os
     import tempfile
@@ -243,6 +262,7 @@ def _eval(args: argparse.Namespace, registry: PluginRegistry) -> int:
     from litl.core.errors import RecipeValidationError
     from litl.core.interfaces import CheckpointRef, EvalEvent, Evaluator
     from litl.core.registry import SlotKind
+    from litl.core.store import _atomic_file, _json_text
 
     try:
         data = yaml.safe_load(args.config.read_text(encoding="utf-8"))
@@ -262,6 +282,27 @@ def _eval(args: argparse.Namespace, registry: PluginRegistry) -> int:
     except ValueError as exc:
         raise RecipeValidationError(f"Invalid evaluator config: {exc}") from exc
     targets = _eval_targets(args.target)
+    provenance: dict[str, Any] | None = None
+    if args.out is not None:
+        resolved_config = params.model_dump(mode="json")
+        dataset_sha256 = None
+        dataset_path = resolved_config.get("dataset_path")
+        if isinstance(dataset_path, str) and Path(dataset_path).is_file():
+            with Path(dataset_path).open("rb") as dataset:
+                dataset_sha256 = hashlib.file_digest(dataset, "sha256").hexdigest()
+        provenance = {
+            "schema_version": 1,
+            "target": str(args.target),
+            "evaluator_type": args.type,
+            "resolved_config": resolved_config,
+            "config_sha256": hashlib.sha256(
+                _json_text(resolved_config).encode("utf-8")
+            ).hexdigest(),
+            "dataset_sha256": dataset_sha256,
+            "checkpoints": [
+                {"path": str(path), "step": step} for path, step, _, _ in targets
+            ],
+        }
     evaluator: Evaluator = _instantiate(plugin, params)
     stream = sys.stdout
     temporary: Path | None = None
@@ -305,7 +346,13 @@ def _eval(args: argparse.Namespace, registry: PluginRegistry) -> int:
         if temporary is not None:
             os.fsync(stream.fileno())
             stream.close()
-            os.replace(temporary, args.out)
+            assert provenance is not None
+            sidecar = args.out.with_name(args.out.name + ".provenance.json")
+            with _atomic_file(sidecar) as staged_provenance:
+                staged_provenance.write_text(_json_text(provenance), encoding="utf-8")
+                # Both complete files are staged before either name is published.
+                # Each replacement is atomic; the pair is not a filesystem transaction.
+                os.replace(temporary, args.out)
     finally:
         if temporary is not None:
             try:
@@ -346,7 +393,7 @@ def main(
 
     Returns:
         0 on success; 1 after printing LitlError or FileNotFoundError on one
-        stderr line.
+        stderr line; 130 on KeyboardInterrupt with the last search checkpoint.
         Unexpected exceptions are not caught.
 
     Raises:
@@ -388,6 +435,7 @@ def main(
         "--out", type=Path, help="Atomic JSONL output (default: stdout)"
     )
     args = parser.parse_args(argv)
+    args.last_checkpoint = None
     from litl.core.errors import LitlError
     from litl.core.registry import default_registry
 
@@ -401,6 +449,14 @@ def main(
         message = " ".join(str(exc).splitlines())
         print(f"litl: {message}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        message = (
+            f"litl: interrupted; last committed checkpoint: {args.last_checkpoint}"
+            if args.command == "search"
+            else "litl: evaluation interrupted"
+        )
+        print(" ".join(message.splitlines()), file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

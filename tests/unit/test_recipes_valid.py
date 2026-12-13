@@ -8,6 +8,9 @@ from typing import Any
 
 import pytest
 
+from litl.core.cache import make_cache_key
+from litl.core.config import RecipeConfig
+
 ROOT = Path(__file__).resolve().parents[2]
 GATE = "recipes/epigen_124m_gate.yaml"
 FULL = "recipes/full_scale/epigen_124m_full.yaml"
@@ -81,7 +84,8 @@ def test_124m_pinned_upstream_parameters(relative: str, max_steps: int) -> None:
         "device": "cuda",
         "weight_decay": 0.01,
         "max_grad_norm": 1.0,
-        "gradient_checkpointing": True,
+        "gradient_checkpointing": False,
+        "allow_tf32": False,
     }
     expected: dict[str, tuple[str, dict[str, Any]]] = {
         "source": (
@@ -150,3 +154,37 @@ def test_gpu_and_ablation_overrides_are_backend_free(
     for key in override.split("=", 1)[0].split("."):
         value = value[key]
     assert value == expected
+
+
+@pytest.mark.parametrize("slot", ["source", "learner"])
+def test_allow_tf32_participates_in_resolved_recipe_and_cache_identity(
+    slot: str,
+) -> None:
+    recipes = [
+        RecipeConfig.model_validate(_validate(ROOT / GATE, overrides))
+        for overrides in (
+            (),
+            (f"{slot}.params.allow_tf32=false",),
+            (f"{slot}.params.allow_tf32=true",),
+        )
+    ]
+    identities: list[tuple[str, str, str]] = []
+    for recipe, enabled in zip(recipes, (False, False, True), strict=True):
+        configured = recipe.source if slot == "source" else recipe.learner
+        assert configured.params.get("allow_tf32") is enabled
+        identities.append(
+            (
+                recipe.canonical_hash(),
+                recipe.resume_fingerprint(),
+                make_cache_key(
+                    component_type=f"hf-{slot}",
+                    cache_version="1",
+                    canonical_config=configured.model_dump(mode="json"),
+                    input_hashes=(),
+                    seed=recipe.loop.seed,
+                ),
+            )
+        )
+    assert identities[0] == identities[1]
+    for default, opted_in in zip(identities[0], identities[2], strict=True):
+        assert default != opted_in

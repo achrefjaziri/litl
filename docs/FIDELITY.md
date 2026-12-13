@@ -10,8 +10,10 @@ and [buffer](https://github.com/eysu35/EpiGen/blob/473ee8cc8eca16db28e16a4a06f36
 
 Commit 4 verifies the controlled-input, world-size-1 paired CPU oracle on a tiny
 GPT-2 with dropout 0.1 and gradient checkpointing. The table separates this
-bounded numerical comparison from deliberate framework differences. Longer
-20–50-step comparisons, live FineWeb measurements, and GPU dogfooding remain pending.
+bounded numerical comparison from deliberate framework differences. The Step 12
+GPU evidence and Step 12.5 acceptance scope are recorded below; they include a
+25-step controlled CUDA comparison, live FineWeb evaluation, a 500-step soak,
+and an isolated CUDA restore/continuation check.
 
 ## Pinned comparison table
 
@@ -30,8 +32,8 @@ bounded numerical comparison from deliberate framework differences. Longer
 | Payload ownership and retention | The upstream buffer retains detached batch tensors with unbounded default capacity. | ExampleStore owns payloads, with unique IDs referenced by replay/cache. Bounded replay is explicit; a parity run must avoid eviction during its comparison horizon. | deliberate litl deviation |
 | Resume | Periodic saves contain learner pretrained files; final saves contain learner and generator weights. The training loop does not restore full optimizer/buffer/RNG continuation state. | Atomic checkpoints preserve weights, AdamW, buffer, control, store view, RNG, budget and trajectory identity for exact CPU resume. | deliberate litl deviation |
 | Cached FLOPs | No litl-style content-addressed generation/probe cache or logical cache-hit budget. | Cached generation/probe work retains logical FLOPs and counters for comparisons. Wall time records execution; logical FLOPs do not claim physical work was recomputed on a hit. | deliberate litl deviation |
-| Held-out data and leakage | OpenWebText evaluation defaults to 500,000 tokens. `eval_offset >= real_train_tokens` is asserted only when a real-data learner contribution is active. | Commit 5 supplies a fixed 1M-input-token FineWeb slice and unconditional startup non-overlap check (`eval_offset >= real_train_tokens`). Dataset revisions, tokenizers, and source order must match across comparisons; no live FineWeb result is claimed. | deliberate litl deviation |
-| Paired reference topology | The entry point supports distributed training, splits batch/replay counts per rank, and synchronizes rewards for the EMA. | First paired reference uses `world_size=1` to isolate algorithm behavior; it makes no distributed equivalence claim. Four independent 1-GPU dogfooding runs remain pending; distributed parity is not claimed. | deliberate litl deviation |
+| Held-out data and leakage | OpenWebText evaluation defaults to 500,000 tokens. `eval_offset >= real_train_tokens` is asserted only when a real-data learner contribution is active. | Commit 5 supplies a fixed 1M-input-token FineWeb slice and unconditional startup non-overlap check (`eval_offset >= real_train_tokens`). Step 12 records the pinned live slice and comparisons below. Dataset revisions, tokenizers, and source order must match across comparisons. | deliberate litl deviation |
+| Paired reference topology | The entry point supports distributed training, splits batch/replay counts per rank, and synchronizes rewards for the EMA. | CPU and CUDA paired references use `world_size=1`. The soak ran four independent 1-GPU arms; it does not establish distributed equivalence. | deliberate litl deviation |
 
 The three YAML configs are standalone; no inheritance supplies hidden defaults.
 Their tags/output directories also differ. `train.slurm` launches two ranks, so
@@ -42,13 +44,59 @@ in code, not in the YAML. No reduced-precision dtype is specified there either.
 
 ## Completion gates
 
-Commit 4 establishes the tiny-model CPU comparison described below, not a
-full-scale or distributed fidelity claim. A longer world-size-1 paired run of
-20–50 steps must still declare resolved configs, initial weights, token inputs,
-RNG alignment, and tolerances, and compare rewards, buffer losses, and generator
-objective. Commit 5 owns the FineWeb Evaluator and 4×1-GPU memory/reward/resume
-dogfooding. FineWeb perplexity and frozen-generator comparisons are diagnostics;
-a short-seed baseline win is not a gate. No GPU result is claimed here.
+**Step 12 is COMPLETE.** The Step 12.5 sign-off accepts the combined evidence
+packet below; all three current software gates exited 0, as recorded in
+[PROGRESS](PROGRESS.md): core **1,246 passed**, full Torch **1,533 passed / 12
+skipped**, and pinned upstream **12 passed**. This unblocks **Step 13
+(EpiSelect)**, with upstream-default verification required before implementation.
+FineWeb perplexity and frozen-generator comparisons are diagnostics; a short-seed
+baseline win is not a gate. The evidence supports the measured world-size-1
+workloads, without a full-paper or distributed claim.
+
+## Step 12 GPU evidence and Step 12.5 acceptance
+
+The GPU packet ran at litl `e99c4c94bbafe2121dc6871cf8cd00b24d40e972`
+against upstream `473ee8cc8eca16db28e16a4a06f362bfda18dff6`, using GPT-2
+revision `607a30d783dfa663caf39e06633721c8d4cfcd7e` (124,439,808 parameters),
+four A100-SXM4-40GB GPUs, and Torch 2.15.0 / CUDA 13.2. These are recorded
+experiments from before the Step 12.5 implementation, not GPU reruns of this diff.
+
+| Evidence | Verified result | Scope |
+| --- | --- | --- |
+| Controlled CUDA comparison | 25 steps; maximum reward difference **3.66e-7**; buffer pre/post differences **6.95e-7 / 7.40e-7**; generator-loss difference **1.65e-6**. | Predeclared absolute tolerance **1e-4**, relative tolerance 0. Maximum learner/source weight differences **3.20e-5 / 1.94e-7**; the optional stricter 1e-5 weight diagnostic did not pass. |
+| Paired FineWeb evaluation | Step-25 perplexity **37.16594052513504** (litl) versus **37.16594052419796** (upstream), absolute difference **9.37e-10**. | Same pinned 1M-input-token slice and evaluation path. |
+| 500-step 4×1-GPU soak | All four arms completed; all three litl arms had **0.00 MiB allocated and reserved VRAM drift**, measured from step 50 to 500; finite rewards; **42/42 FineWeb evaluations** completed. | litl EpiGen, frozen-generator, no-buffer, and upstream arms. The zero-drift statement covers the three litl arms, using process-local allocator statistics. |
+| Isolated CUDA resume follow-up | Parts A, B, and C each report **0 / 0 maximum absolute / relative difference**, bit-exact at `e99c4c9`. | A: immediate live/restored weights, AdamW, buffer, store, budget, controls and trajectory. B: deterministic 4 versus 2+2 steps. C: independent default-CUDA continuations from the same checkpoint and reference. Workload: batch 8, 64 generated tokens, 4 probe steps, 2 replay batches. B/C exclude elapsed time, random shard filenames and ambient global RNG snapshots; A excludes none of its requested state. |
+| External-researcher dogfooding | Four CPU workflows completed; plugin, artifact inspection, evaluation, SIGINT, and resume friction recorded. | Step 12.5 addresses F01/F02/F03/F04/F08/F09/F12/F14 and adds the runnable external hook example. |
+
+FineWeb revision is `9bb295ddab0e05d785b879661af7260fed5140fc`; the fixed
+offset-0 slice has SHA-256
+`2283cd2fb071b1462d1049bd5b14a3d7ae1a63deb6a6441400ebf9fa91439453`.
+Local evidence: [GPU report](../dogfood/step12_gpu_dogfood_20261212T161724Z/REPORT.md),
+[controlled metrics](../dogfood/step12_gpu_dogfood_20261212T161724Z/parity/controlled/summary.json),
+[isolated resume report](../dogfood/step12_cuda_resume_check_20261213T101538Z/REPORT.md),
+and [researcher report](../dogfood/dogfood_value_20261213T103604Z/VALUE_AND_FRICTION_REPORT.md).
+
+The requested Step 12 acceptance combines these packets. It does not rewrite
+the original GPU report's overall **FAIL**: profiling/performance isolation
+checks failed, foreign processes were observed on GPUs 0, 1, and 3, and its
+20 versus 10+10 resume comparison diverged. The isolated follow-up establishes
+exact restoration and the measured short continuations; it did not rerun the
+longer failed comparison. Part B permitted a nondeterministic attention kernel
+warning, and Part C observed zero branch variance only for its workload. There
+is no general guarantee of bitwise CUDA trajectories or isolated throughput.
+These limits remain visible with the Step 12 sign-off and do not authorize a
+later algorithm's implementation.
+
+Step 12.5 retains strict FP32 master weights and defaults `allow_tf32=false` in
+both HF roles. Calls scope the matmul policy and restore it even on errors.
+Both 124M recipes now default to `gradient_checkpointing=false`; the paired CPU
+fixture explicitly enables checkpointing to retain its existing coverage. These
+settings enter recipe/cache/resume identity. The GPU measurements above remain
+associated with their recorded configurations; opting into TF32 requires a new
+numerical comparison. Search output, sample text, resume field differences,
+evaluation provenance, hook contracts and timer definitions are documented in
+[README](../README.md) and [DESIGN](DESIGN.md).
 
 ## Commit 2 contract boundary
 
@@ -71,7 +119,7 @@ fingerprints guard token compatibility; revision pins and gradient checkpointing
 are supported by both HF roles. Local verification status is in PROGRESS.
 Commit 4 supplies the [gate recipe](../recipes/epigen_124m_gate.yaml),
 [full recipe](../recipes/full_scale/epigen_124m_full.yaml), and paired CPU oracle.
-GPU gates remain pending.
+The later GPU evidence is recorded in the Step 12 section above.
 Cache-hit FLOPs retain logical-work accounting.
 
 ## Commit 4 paired CPU oracle
@@ -126,7 +174,8 @@ subsequent generator weight differences. These values are observations for the
 pinned local environment, not universal bitwise guarantees across backends.
 
 All three Commit 4 gates pass; see [PROGRESS](PROGRESS.md) for counts and logs.
-Commit 5 implements the evaluation path below; 4×1-GPU dogfooding remains pending.
+Commit 5 implements the evaluation path below; subsequent 4×1-GPU dogfooding
+is recorded in the Step 12 section above.
 
 
 ## Commit 5 evaluation boundary
@@ -151,6 +200,8 @@ Chunk caches follow tokenizer content identity. EvalEvents preserve training
 checkpoint FLOPs and wall time; post-hoc evaluation cost is not added to them.
 
 The CPU checkpoint-format and micro-batch comparisons are tracked in PROGRESS.
-Live FineWeb measurements and 4×1-GPU dogfooding remain pending and are not part
-of this implementation gate. Existing paired upstream algorithm tests must pass
-unchanged; no distributed or longer-run fidelity claim follows from this work.
+The subsequent live FineWeb and 4×1-GPU packet is recorded above. Step 12.5 adds
+an atomic `<out>.provenance.json` with resolved evaluator config and SHA-256,
+local dataset SHA-256 when applicable, target, type and evaluated paths/steps.
+Validation failure publishes neither output nor provenance. Existing paired
+upstream algorithm tests remain unchanged; distributed fidelity is unclaimed.

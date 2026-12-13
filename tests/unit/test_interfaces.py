@@ -11,6 +11,7 @@ import dataclasses
 import importlib
 import inspect
 import itertools
+import re
 import subprocess
 import sys
 import textwrap
@@ -780,6 +781,62 @@ def test_batch_loss_mean(loss_sum: float, n_tokens: int) -> None:
     assert record.loss_sum == loss_sum
     assert record.n_tokens == n_tokens
     assert record.mean == loss_sum / n_tokens
+
+
+def test_token_weighted_mean_is_public_and_reduces_group_token_counts() -> None:
+    api = _interfaces()
+    core = importlib.import_module("litl.core")
+    helper = getattr(api, "token_weighted_mean", None)
+    assert callable(helper), "interfaces must expose token_weighted_mean"
+    assert "token_weighted_mean" in api.__all__
+    assert "token_weighted_mean" in core.__all__
+    exported = getattr(core, "token_weighted_mean", None)
+    assert callable(exported)
+    assert exported is helper
+    hints = get_type_hints(helper)
+    assert set(hints) == {"batches", "return"}
+    assert get_origin(hints["batches"]) is collections.abc.Sequence
+    assert get_args(hints["batches"]) == (api.BatchLoss,)
+    assert hints["return"] is float
+    batches = (api.BatchLoss(18.0, 2), api.BatchLoss(6.0, 6))
+    for group in (batches, list(batches)):
+        result = helper(group)
+        assert isinstance(result, float)
+        assert result == pytest.approx(24.0 / 8.0)
+        assert result != sum(batch.mean for batch in batches) / len(batches)
+    assert helper((api.BatchLoss(-2.0, 4),)) == -0.5
+
+
+@pytest.mark.parametrize("batches", [(), []])
+def test_token_weighted_mean_rejects_empty_groups(batches: Any) -> None:
+    helper = getattr(_interfaces(), "token_weighted_mean", None)
+    assert callable(helper), "interfaces must expose token_weighted_mean"
+    with pytest.raises(ValueError):
+        helper(batches)
+
+
+@pytest.mark.parametrize(
+    "contract",
+    ["factory()", "ProbeHookContext", "TorchProbeHook", "hook_results[name]"],
+)
+def test_hook_spec_docs_describe_factory_context_and_result_lookup(
+    contract: str,
+) -> None:
+    doc = _interfaces().HookSpec.__doc__
+    assert doc is not None
+    assert contract in doc
+
+
+def test_eval_event_docs_state_completed_step_indexing() -> None:
+    doc = _interfaces().EvalEvent.__doc__
+    assert doc is not None
+    normalized = " ".join(doc.lower().split())
+    assert re.search(r"\bcompleted[- ]steps?\b", normalized), (
+        "EvalEvent.step counts completed steps, matching checkpoint names"
+    )
+    assert "at a zero-based loop step" not in normalized, (
+        "Remove the contradictory zero-based claim about EvalEvent.step"
+    )
 
 
 @pytest.mark.parametrize(

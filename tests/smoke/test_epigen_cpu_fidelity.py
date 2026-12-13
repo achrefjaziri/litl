@@ -52,6 +52,9 @@ def _run_cli(model: Path, output: Path, ablation: str, *extra: str) -> None:
         f"learner.params.model={model}",
         "source.params.device=cpu",
         "learner.params.device=cpu",
+        # Preserve this fixture's checkpointing coverage as GPU defaults change.
+        "source.params.gradient_checkpointing=true",
+        "learner.params.gradient_checkpointing=true",
         "source.params.max_new_tokens=8",
         "optimizer.params.batch_size=2",
         "loop.probe_steps=2",
