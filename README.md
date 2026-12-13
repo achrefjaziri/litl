@@ -105,6 +105,53 @@ replay buffer gives zero reward. This run establishes CPU integration; upstream
 current-plus-replay comparisons and GPU health evidence are recorded separately
 in [FIDELITY](docs/FIDELITY.md).
 
+## Local corpus selection
+
+`mixture` samples local Parquet domains with replacement. Each file needs a
+nonblank string `text` column and may include a nonblank string `id` column.
+Construction loads the domain text into memory and validates every row.
+`ucb_bandit` chooses among discrete conditioning configurations using UCB1;
+its scalar reward comes from the configured signal. These slots require no ML
+backend themselves. For example, combine these selections with an `hf` learner
+pointing to a local model and an `epiplexity` signal:
+
+```yaml
+source:
+  type: mixture
+  params:
+    domains:
+      science: /data/science.parquet
+      history: /data/history.parquet
+optimizer:
+  type: ucb_bandit
+  params:
+    batch_size: 32
+    arms:
+      - weights: {science: 1.0, history: 0.0}
+      - weights: {science: 0.0, history: 1.0}
+loop:
+  learner_plan: rollback
+  rollback_optimizer: fresh
+  probe_steps: 2
+```
+
+Every weight mapping must name all configured domains, use finite nonnegative
+values, and have positive total mass. Direct generation without conditioning
+samples domains uniformly. Source capabilities are exactly `{CONDITIONABLE}`;
+sampling reports zero generation FLOPs and zero generated tokens because it
+does not tokenize or generate new text. Provenance retains the domain, row index,
+and optional original ID; repeated draws receive unique emitted IDs.
+
+The bandit tries each arm once, then selects the largest
+`mean_reward + sqrt(exploration * log(total_count) / arm_count)`, using seeded
+tie breaking. `exploration` defaults to `2.0`; `include_generated: true` requests
+the `generated` evaluation group so the default loss-drop signal has feedback.
+Set it to false when using fixed driver evaluations instead. The optimizer
+updates its own statistics and returns no source weight update. Checkpoints
+preserve arm statistics and the source emission counter; corpus content changes
+reject source restoration and invalidate generation cache keys. These are local
+UCB defaults, not EpiSelect scaling-law forecasting or Track B transfer results.
+
 ## HF configuration
 
 Trainable `hf` source and learner slots accept only `dtype: float32`; 16-bit

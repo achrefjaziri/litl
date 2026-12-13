@@ -1,5 +1,11 @@
 # litl — Progress
 
+- [x] Step 13 — **COMPLETE, verified and uncommitted**: the current request explicitly
+  selects LADDER Step 13 (`MixtureSource` + `UCBBanditOptimizer`). This supersedes
+  the provisional EpiSelect renumbering below. The implementation contract is in
+  DESIGN; EpiSelect remains a separate Step 14. All requested gates exited 0;
+  detailed TDD and verification results are recorded at the end of this file.
+
 - [x] Step 12.5 — **COMPLETE**. All Pass A assertions are preserved; the UX fixes,
   public group reducer/hook contracts, scoped TF32, 124M checkpointing defaults,
   and runnable external-plugin example are verified. All three required gates
@@ -93,9 +99,11 @@ the current acceptance scope.
   - The initial focused run exposed two per-example evaluation differences of 1.11e-6 against the unchanged 1e-6 tolerance. Accumulating FP32 token losses in FP64 resolved them; all 20 targeted reduction/config cases and all 165 HF learner cases in the full gate passed. No test threshold was relaxed.
 - [x] Step 12 — **COMPLETE**: controlled CUDA parity, 4×1-GPU health soak,
   isolated resume evidence, external dogfooding and Step 12.5 fixes accepted.
-- [ ] Step 13 — EpiSelectOptimizer, **UNBLOCKED** by the Step 12.5 handoff; requires
-  upstream-default verification before implementation. This replaces the older
-  Step 14 label in LADDER; MixtureSource/UCBBanditOptimizer remain deferred.
+- [x] Step 13 — MixtureSource/UCBBanditOptimizer, all requested gates passed.
+  The current request selects LADDER's numbering and supersedes the Step 12.5
+  handoff's provisional EpiSelect renumbering.
+- [ ] Step 14 — EpiSelectOptimizer; requires separate upstream-default verification
+  and authorization before implementation.
 - [ ] Step 15a — VLLMSource adapter.
 - [ ] Step 15b — DistilabelSource adapter; verify installed signature first.
 - [ ] Step 15c — DataDreamerSource adapter; verify installed signature first.
@@ -284,5 +292,53 @@ the current acceptance scope.
   - Targeted HF source/learner/recipe verification passed **352 tests (125.91s)**.
     Existing sample files without `text` are backfilled on append while keeping
     tagged payload strings intact. Sample/rewind regressions and manual legacy
-    append/rewind checks pass; malformed legacy payloads leave original Parquet
-    bytes unchanged. Final Pass A checksum and `git diff --check` audits pass.
+  append/rewind checks pass; malformed legacy payloads leave original Parquet
+  bytes unchanged. Final Pass A checksum and `git diff --check` audits pass.
+
+- [x] Step 13 — Local corpus mixtures and discrete UCB conditioning.
+  - Registered `mixture` at `litl.sources.mixture:MixtureSource` and `ucb_bandit`
+    at `litl.optimizers.bandit:UCBBanditOptimizer` using the live package layout.
+    Mixture sampling uses local seeded RNG, exact domain weight validation,
+    original domain/row provenance, unique emitted IDs, and known zero generation
+    FLOPs/tokens. Plain state binds the emission counter to corpus content.
+  - UCB tries every arm, then selects by empirical mean plus exploration bonus;
+    seeded ties, stable mean updates, read-only asks, atomic request/state
+    validation and detached metrics are covered. It requires only CONDITIONABLE
+    and returns no source update. Both plugins declare strict frozen schemas and
+    explicit ClassVar metadata. No core, learner, signal or evaluator changes.
+  - Reconciled historical `litl.plugins.*`, FILTERABLE without a filtering API,
+    removed probe/evaluation fields, and provisional Step 13/14 numbering.
+    DESIGN was amended before code. README documents the public config surface.
+    EpiSelect forecasting and full Track B transfer remain separately deferred;
+    no new upstream algorithm defaults or GPU/transfer claims are introduced.
+  - Pass A: `make check` passed Ruff, format and strict mypy, collected cleanly,
+    then reported **177 failed, 1,246 passed, 301 deselected (39.87s)**. All new
+    failures were absent Step 13 modules/entry points; all existing tests passed.
+    Two new rejection-test fixtures subsequently replaced invalid `BaseModel()`
+    construction with a trivial model subclass, preserving their exact rejection
+    assertions. No pre-existing test or Pass A assertion was weakened.
+  - Review added two regressions before fixing array-valued fingerprint acceptance
+    and mutated empty domain configuration: **2 failed, 63 deselected (0.36s)**.
+    The import-blocker subprocess also exposed PyArrow background I/O shutdown;
+    explicitly closed synchronous Parquet reads fixed it. Final targeted tests:
+    **179 passed, 2 deselected (1.35s)**, including both contract mixins, proportions,
+    noisy-reward convergence, malformed inputs/state, codec continuation, exact
+    rollback resume, and warm cache replay. All fixtures and tests are offline.
+  - All final gates exited **0**:
+    - Torch-free `make check`: **1,425 passed, 301 deselected (41.67s)**.
+      Used `UV_PROJECT_ENVIRONMENT=/tmp/litl-commit2-core-venv`, `UV_NO_SYNC=1`,
+      and `/tmp/litl-step13-mypy-core`; Torch, Transformers, safetensors and
+      datasets were explicitly confirmed absent. A fresh-process `sys.meta_path`
+      blocker covers imports, schema validation, discovery and actual sampling.
+    - `uv run --frozen --extra torch env UV_NO_SYNC=1 make check-torch`:
+      **1,714 passed, 12 skipped (721.81s)**. Includes both new tiny local HF
+      rollback modes preserving weights, gradients, optimizer state and RNGs.
+    - `LITL_UPSTREAM_EPIGEN_DIR=/tmp/litl-step10-epigen-upstream uv run --frozen
+      --extra torch env UV_NO_SYNC=1 pytest -m upstream`: **12 passed,
+      1,714 deselected, 1 dependency deprecation warning (33.90s)**. Checkout
+      remains clean at `473ee8cc8eca16db28e16a4a06f362bfda18dff6`.
+    - Both make gates passed Ruff, formatting (**59 files**) and strict mypy
+      (**50 source/test files**). `git diff --check` passed. No commit created.
+  - Logs: `/tmp/litl-step13-red.log`, `/tmp/litl-step13-review-red.log`,
+    `/tmp/litl-step13-targeted.log`, `/tmp/litl-step13-core.log`,
+    `/tmp/litl-step13-torch.log`, and `/tmp/litl-step13-upstream.log`.

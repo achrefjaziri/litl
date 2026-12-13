@@ -4,11 +4,22 @@ Authoritative Step 0–21 implementation sequence. Each step is scoped separatel
 
 ## Current API amendments (supersede historical prompts below)
 
+The current Step 13 request follows this ladder's `MixtureSource` and
+`UCBBanditOptimizer` scope, superseding PROGRESS's provisional EpiSelect
+renumbering. Use `src/litl/sources/mixture.py` and
+`src/litl/optimizers/bandit.py`, registered as `mixture` and `ucb_bandit` in
+`pyproject.toml`. Source sampling implements conditioning only, so it declares
+`{CONDITIONABLE}` rather than claiming the historical unimplemented `FILTERABLE`.
+See DESIGN's Step 13 contract for schema, sampling, UCB and state semantics.
+EpiSelect forecasting remains Step 14; Track B execution/transfer remains Step 19.
+
 Steps 8–11 retain their original prompts as history. Their older
 `litl.plugins.*`, `hf_causal_lm`, `hf_stateful`, and learner-mode references are
 superseded by `litl.sources.hf`, `litl.learners.hf`, the `hf` entry points, and
-explicit `evaluate`/`probe`/`train_step` verbs selected by `loop.probe_mode`.
-The Step 3 signal statefulness check uses `loop.probe_mode`, not learner metadata.
+explicit `evaluate`/`probe`/`train_step` verbs selected by `loop.learner_plan`.
+`LearnerPlan` and `RollbackOptimizerInit` supersede `ProbeMode`; signals are
+independent of learner persistence. `EvalRequest` replaces `eval_example_ids`,
+grouped `BatchLoss` uses `token_weighted_mean`, and telemetry is `StepEvent` v2.
 
 Commit 1 / Phase 0 removes `loop.batch_size` and `learner.params.inner_steps`:
 `optimizer.params.batch_size` owns generation size and `loop.probe_steps` supplies

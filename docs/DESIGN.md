@@ -1,5 +1,45 @@
 # litl — Locked Design
 
+## Step 13 implementation contract
+
+This task follows LADDER Step 13: `MixtureSource` and `UCBBanditOptimizer`.
+It supersedes PROGRESS's provisional renumbering of EpiSelect. Scaling-law
+forecasting remains Step 14 and requires its separate upstream-default review.
+
+`litl.sources.mixture:MixtureSource` registers as `mixture`. Its frozen config
+requires `domains`, a nonempty mapping of nonblank domain names to local Parquet
+file paths. Every domain contains nonempty UTF-8 `text` rows and optionally
+nonblank string `id` values. Sampling is with replacement: choose a domain by
+`conditioning["weights"]` (an exact name-to-finite-nonnegative-weight mapping,
+with positive mass), then a uniform row using a per-call local seeded RNG.
+Absent conditioning means uniform domains. Unknown conditioning keys fail.
+Only `CONDITIONABLE` is declared: no filtering API or source training is added.
+Original domain, row index, and optional original ID remain in provenance;
+emission IDs incorporate corpus identity, call counter, request and seed.
+Sampling reports `flops=0.0` and `generated_tokens=0` (no tokenizer is invoked).
+Plain state v1 carries `corpus_fingerprint` and nonnegative `generation_count`;
+restoration rejects changed corpora and malformed state before mutation.
+
+`litl.optimizers.bandit:UCBBanditOptimizer` registers as `ucb_bandit`, requiring
+only `CONDITIONABLE`. Frozen config requires nonempty, distinct JSON conditioning
+`arms`; `batch_size=32`, `exploration=2.0`, and `include_generated=True` are local
+algorithm defaults, not EpiGen defaults. Each arm is tried once in index order,
+then maximizes `mean_reward + sqrt(exploration * log(total_count) / arm_count)`;
+exact ties use a local RNG seeded by `LoopContext.seed`. `ask()` is read-only.
+Specs carry arm index and completed-round metadata, and optionally request the
+`generated` evaluation group using `EvalRequest(include_generated=True)`.
+`tell()` validates the request, unique aligned IDs and finite reward before
+updating counts/means, and returns `None`. Stale/duplicate rounds fail. State v1
+carries a config fingerprint, counts and means; loading validates exact keys,
+types, lengths, nonnegative counts, finite means, and zero means for untried arms
+atomically. Total observations are bounded by `2**53 - 1` for exact float count
+telemetry. `last_metrics()` exposes detached arm/count/mean/reward floats.
+
+Both plugins preserve global RNG streams and detach mutable configuration,
+state, requests and outputs. No core contract changes or backend dependencies
+are needed. Tests precede implementation, use only local fixtures, and exercise
+rollback, both rollback optimizer initializations, cache replay and checkpoints.
+
 ## Step 12.5 implementation contract
 
 This amendment supersedes the older UX/default descriptions below. Pass A tests

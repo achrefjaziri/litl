@@ -20,12 +20,14 @@ litl = "litl.cli:main"
 
 [project.entry-points."litl.sources"]
 hf = "litl.sources.hf:HFSource"
+mixture = "litl.sources.mixture:MixtureSource"
 
 [project.entry-points."litl.learners"]
 hf = "litl.learners.hf:HFLearner"
 
 [project.entry-points."litl.optimizers"]
 reinforce = "litl.optimizers.reinforce:ReinforceOptimizer"
+ucb_bandit = "litl.optimizers.bandit:UCBBanditOptimizer"
 
 [project.entry-points."litl.signals"]
 epiplexity = "litl.signals.epiplexity:EpiplexitySignal"
