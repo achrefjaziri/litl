@@ -11,6 +11,7 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from litl.core.errors import RecipeValidationError
 from litl.core.interfaces import (
     Capability,
     Example,
@@ -59,6 +60,8 @@ class MixtureSource:
     Construction eagerly reads and validates the local corpus. Payloads retain
     only text; extra Parquet columns are ignored. Reload a new instance to use
     changed files. State rejects a different corpus rather than resuming on it.
+    Invalid corpus files raise RecipeValidationError with domain/path context;
+    missing files retain FileNotFoundError.
     """
 
     capabilities: ClassVar[frozenset[Capability]] = frozenset(
@@ -77,27 +80,32 @@ class MixtureSource:
         self._rows: dict[str, list[dict[str, Any]]] = {}
         for name in self._domains:
             path = Path(config.domains[name])
-            with pq.ParquetFile(path) as parquet:
-                # Synchronous reads keep background Python-file I/O from outliving
-                # the source or a short-lived schema/discovery subprocess.
-                table = parquet.read(use_threads=False)
-            if not table.num_rows or "text" not in table.column_names:
-                raise ValueError(
-                    f"Domain {name!r} at {path} requires nonempty text rows"
-                )
-            columns = ["text"] + (["id"] if "id" in table.column_names else [])
-            rows = table.select(columns).to_pylist()
-            for index, row in enumerate(rows):
-                if type(row["text"]) is not str or not row["text"].strip():
+            try:
+                with pq.ParquetFile(path) as parquet:
+                    # Keep background Python-file I/O from outliving the source.
+                    table = parquet.read(use_threads=False)
+                if not table.num_rows or "text" not in table.column_names:
                     raise ValueError(
-                        f"Domain {name!r} row {index} requires nonblank string text"
+                        f"Domain {name!r} at {path} requires nonempty text rows"
                     )
-                if "id" in row and (
-                    type(row["id"]) is not str or not row["id"].strip()
-                ):
-                    raise ValueError(
-                        f"Domain {name!r} row {index} requires a nonblank string id"
-                    )
+                columns = ["text"] + (["id"] if "id" in table.column_names else [])
+                rows = table.select(columns).to_pylist()
+                for index, row in enumerate(rows):
+                    if type(row["text"]) is not str or not row["text"].strip():
+                        raise ValueError(
+                            f"Domain {name!r} row {index} requires nonblank string text"
+                        )
+                    if "id" in row and (
+                        type(row["id"]) is not str or not row["id"].strip()
+                    ):
+                        raise ValueError(
+                            f"Domain {name!r} row {index} requires a nonblank string id"
+                        )
+            except ValueError as exc:
+                # ArrowInvalid is a ValueError; missing files/import errors are not.
+                raise RecipeValidationError(
+                    f"MixtureSource could not load domain {name!r} from {path}: {exc}"
+                ) from exc
             self._rows[name] = rows
         self._corpus_fingerprint = _fingerprint(self._rows)
         self._generation_count = 0

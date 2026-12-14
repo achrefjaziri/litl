@@ -16,7 +16,9 @@ uv sync --extra torch   # Also install Torch, Transformers, and safetensors
 With pip, use `pip install -e .` for core or `pip install -e '.[torch]'` for HF
 execution. The optional `litl[torch]` dependencies load when an HF source or
 learner is constructed, or when an HF evaluator runs. CLI help and recipe validation work without them. Core installation
-does not run HF models; other extras are currently placeholders.
+does not run HF models. The `vllm`, `distilabel`, and `datadreamer` extras are
+dependency placeholders: their source adapters are included, but a compatible
+backend must be installed separately (see below).
 
 ## Six-slot architecture
 
@@ -33,6 +35,58 @@ The search loop uses the first four slots. `hf_perplexity` evaluates saved
 checkpoints through `litl eval`; trainer/scaling commands remain later steps. Observers consume events without changing the
 run. Slots exchange plain Python, NumPy, or Pydantic values, never framework
 tensors. Source capabilities are sets checked against optimizer requirements.
+
+## External generation sources
+
+`vllm`, `distilabel`, and `datadreamer` provide `{CONDITIONABLE}` sources under
+`litl.sources`. Their schemas validate without importing backend packages or user
+factories. They work with existing learners, signals, optimizers and `litl search`;
+they do not add a trainer, CLI command, or recipe.
+
+For `vllm`, configure a model path/identifier and its actual parameter count:
+
+```yaml
+source:
+  type: vllm
+  params:
+    model: /models/generator
+    model_num_parameters: 124000000
+    max_new_tokens: 128
+    prompt_template: "{prompt}"
+    sampling_params: {temperature: 1.0, top_p: 1.0, top_k: 0}
+```
+
+Conditioning accepts `prompt`, `temperature`, `top_p`, and `top_k`. Generated
+examples contain completion text; provenance records the effective policy and
+model identity. Token counts come from completion token IDs, excluding prompts.
+Install a vLLM release compatible with your device and Torch stack separately.
+
+`distilabel` requires `pipeline_factory: my_module:build_pipeline`; the callable
+receives `(spec, seed)` and returns a pipeline with `run(use_cache=False)`.
+Every leaf and dataset split contributes rows. `datadreamer` requires
+`workflow_factory: my_module:run_workflow` and `output_dir: /path/to/workspaces`;
+the callable receives `(spec, seed)` inside a DataDreamer context and returns
+exported rows. Factories receive a copied request and must export exactly `spec.n`
+rows with nonblank `text` and measured integer `generated_tokens >= 0`.
+Conditioning and optional exported `metadata` use finite JSON-compatible values.
+
+Both pipeline adapters accept `model_num_parameters`, defaulting to `null` for
+unknown FLOPs. Set it only when one parameter count describes all exported model
+work; then generation FLOPs are `2 * N * D`. vLLM and DataDreamer declare
+nondeterministic execution. Distilabel also defaults to false; set
+`is_deterministic: true` only for a reproducible pipeline. All adapters preserve
+caller Python, NumPy and already-loaded Torch RNGs; this does not guarantee
+determinism in backend workers. DataDreamer workspaces are separated by config,
+seed and conditioning, and remain SDK-owned files even if export validation fails.
+
+Installed SDK signatures were checked against Distilabel **1.5.3** and DataDreamer
+**0.46.0**. DataDreamer's `datadreamer-dev` wheel does not declare its dependencies;
+follow its [pinned setup requirements](https://github.com/datadreamer-dev/DataDreamer/blob/4d232497a17b4e5f7392c1b06e2f8a7ad289ecd4/src/requirements.txt)
+in a separate environment. Those requirements include datasets `<4` and
+Transformers `<4.50`, conflicting with this repository's locked Torch environment.
+Do not assume `pip install 'litl[datadreamer]'` installs a working SDK. Offline
+tests cover adapter contracts and real SDK export/context shapes; live GPU/model
+execution remains dependent on the selected backend and factory.
 
 ## FLOPs accounting
 

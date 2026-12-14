@@ -19,13 +19,17 @@ dependencies = [
 litl = "litl.cli:main"
 
 [project.entry-points."litl.sources"]
+datadreamer = "litl.sources.datadreamer_source:DataDreamerSource"
+distilabel = "litl.sources.distilabel_source:DistilabelSource"
 hf = "litl.sources.hf:HFSource"
 mixture = "litl.sources.mixture:MixtureSource"
+vllm = "litl.sources.vllm_source:VLLMSource"
 
 [project.entry-points."litl.learners"]
 hf = "litl.learners.hf:HFLearner"
 
 [project.entry-points."litl.optimizers"]
+episelect = "litl.optimizers.episelect:EpiSelectOptimizer"
 reinforce = "litl.optimizers.reinforce:ReinforceOptimizer"
 ucb_bandit = "litl.optimizers.bandit:UCBBanditOptimizer"
 

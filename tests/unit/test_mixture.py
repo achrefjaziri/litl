@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import json
 import random
+import subprocess
+import sys
 from collections import Counter
 from copy import deepcopy
 from dataclasses import asdict, replace
@@ -16,6 +19,7 @@ import pyarrow.parquet as pq
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from litl.core.errors import RecipeValidationError
 from litl.core.interfaces import Capability, GenerationSpec, Source, TrainableSource
 from litl.core.store import ExampleStore, dumps_plain, loads_plain
 from litl.testing import SourceContractTests
@@ -333,8 +337,11 @@ def test_malformed_corpus_fails_with_domain_context(
 ) -> None:
     path = tmp_path / "bad.parquet"
     pq.write_table(pa.Table.from_pylist(rows), path)
-    with pytest.raises(ValueError, match="broken"):
+    with pytest.raises(RecipeValidationError, match="broken") as caught:
         _source({"broken": str(path)})
+    assert str(path) in str(caught.value)
+    assert "MixtureSource" in str(caught.value)
+    assert isinstance(caught.value.__cause__, ValueError)
 
 
 def test_missing_file_corrupt_file_and_text_only_domain(tmp_path: Path) -> None:
@@ -342,8 +349,10 @@ def test_missing_file_corrupt_file_and_text_only_domain(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="data.parquet"):
         _source({"local": str(path)})
     path.write_text("not parquet")
-    with pytest.raises(ValueError, match="(?i)(local|parquet)"):
+    with pytest.raises(RecipeValidationError, match="(?i)(local|parquet)") as caught:
         _source({"local": str(path)})
+    assert str(path) in str(caught.value)
+    assert isinstance(caught.value.__cause__, pa.ArrowInvalid)
     pq.write_table(pa.table({"text": ["héllo offline"]}), path)
     source = _source({"local": str(path)})
     result = source.generate(GenerationSpec("text-only", 3), seed=0)
@@ -351,3 +360,98 @@ def test_missing_file_corrupt_file_and_text_only_domain(tmp_path: Path) -> None:
     assert all(
         item.provenance.metadata["domain"] == "local" for item in result.examples
     )
+
+
+@pytest.mark.parametrize("error_type", [pa.ArrowInvalid, RuntimeError, ImportError])
+def test_failed_parquet_read_closes_file_and_preserves_unexpected_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+) -> None:
+    path = tmp_path / "read-error.parquet"
+    pq.write_table(pa.table({"text": ["valid"]}), path)
+    error = error_type("read failed\nwith details")
+    closed: list[pq.ParquetFile] = []
+    original_close = pq.ParquetFile.close
+
+    def fail_read(self: pq.ParquetFile, **kwargs: Any) -> pa.Table:
+        raise error
+
+    def track_close(self: pq.ParquetFile, force: bool = False) -> None:
+        original_close(self, force=force)
+        closed.append(self)
+
+    monkeypatch.setattr(pq.ParquetFile, "read", fail_read)
+    monkeypatch.setattr(pq.ParquetFile, "close", track_close)
+    expected = RecipeValidationError if error_type is pa.ArrowInvalid else error_type
+    with pytest.raises(expected) as caught:
+        _source({"broken": str(path)})
+    assert len(closed) == 1
+    if error_type is pa.ArrowInvalid:
+        assert caught.value.__cause__ is error
+        assert str(path) in str(caught.value)
+    else:
+        assert caught.value is error
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "corrupt",
+        "zero_bytes",
+        "empty",
+        "missing_text",
+        "non_text",
+        "invalid_id",
+        "missing",
+    ],
+)
+def test_cli_invalid_mixture_corpus_is_concise_and_leaves_no_output(
+    tmp_path: Path, kind: str
+) -> None:
+    path = tmp_path / "bad.parquet"
+    if kind in {"corrupt", "zero_bytes"}:
+        path.write_bytes(b"not parquet" if kind == "corrupt" else b"")
+    elif kind != "missing":
+        rows: dict[str, list[dict[str, Any]]] = {
+            "empty": [],
+            "missing_text": [{"other": "no text"}],
+            "non_text": [{"text": 42}],
+            "invalid_id": [{"text": "valid", "id": None}],
+        }
+        pq.write_table(pa.Table.from_pylist(rows[kind]), path)
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(
+        json.dumps(
+            {
+                "name": "invalid-mixture",
+                "source": {
+                    "type": "mixture",
+                    "params": {"domains": {"broken": str(path)}},
+                },
+                "learner": {"type": "hf", "params": {"model": "unused-local-model"}},
+                "signal": {"type": "epiplexity"},
+                "optimizer": {
+                    "type": "ucb_bandit",
+                    "params": {"arms": [{"weights": {"broken": 1}}]},
+                },
+                "loop": {"learner_plan": "rollback"},
+                "budget": {"max_steps": 1},
+            }
+        )
+    )
+    output = tmp_path / "run"
+    result = subprocess.run(
+        [sys.executable, "-m", "litl.cli", "search", str(recipe), "--out", str(output)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert len(result.stderr.strip().splitlines()) == 1, result.stderr
+    assert result.stderr.startswith("litl:")
+    assert "Traceback" not in result.stderr
+    assert str(path) in result.stderr
+    if kind != "missing":
+        assert "MixtureSource" in result.stderr and "broken" in result.stderr
+    assert not output.exists()

@@ -88,6 +88,25 @@ def _hash(value: Any) -> str:
     return hashlib.sha256(dumps_plain(value, canonical=True).encode()).hexdigest()
 
 
+def _example_content(example: Example) -> str:
+    """Compare complete stored values without copying NumPy array padding."""
+    provenance = example.provenance
+    return dumps_plain(
+        (
+            example.id,
+            example.payload,
+            example.metadata,
+            provenance.source,
+            provenance.seed,
+            None
+            if provenance.sampling_params is None
+            else asdict(provenance.sampling_params),
+            provenance.metadata,
+        ),
+        canonical=True,
+    )
+
+
 def _recipe_differences(before: Any, after: Any, prefix: str = "") -> list[str]:
     """Describe changed JSON recipe fields with stable, actionable dot paths."""
     if isinstance(before, dict) and isinstance(after, dict):
@@ -393,7 +412,27 @@ class LoopDriver:
                 examples, cached.generated_tokens, cached.flops, cached.metrics
             ), cached.example_ids
         result = self.source.generate(spec, seed=seed)
-        generated_ids = self.store.put_batch(result.examples)
+        generated_ids = tuple(example.id for example in result.examples)
+        if any(type(item) is not str for item in generated_ids):
+            raise TypeError("Example.id must be a string")
+        if len(set(generated_ids)) != len(generated_ids):
+            raise ValueError("Duplicate example IDs within generated batch")
+        existing_ids = tuple(item for item in generated_ids if self.store.has_id(item))
+        existing = (
+            {example.id: example for example in self.store.get_by_ids(existing_ids)}
+            if existing_ids
+            else {}
+        )
+        for example in result.examples:
+            if example.id in existing and _example_content(example) != _example_content(
+                existing[example.id]
+            ):
+                raise ValueError(f"Conflicting generated example ID: {example.id!r}")
+        # A cache bypass still executes generation and charges its logical work.
+        # Identical stable IDs may already exist in a shared store from another run.
+        self.store.put_batch(
+            tuple(example for example in result.examples if example.id not in existing)
+        )
         self.cache.put_generation(
             key,
             CachedGeneration(

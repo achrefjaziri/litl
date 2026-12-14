@@ -1,10 +1,204 @@
 # litl — Locked Design
 
+## Step 15 implementation contract
+
+Step 15 is the three conditioning-only source adapters: `vllm`, `distilabel`,
+and `datadreamer`, registered under `[project.entry-points."litl.sources"]`.
+Modules live in `litl.sources.{vllm_source,distilabel_source,datadreamer_source}`,
+superseding historical `litl.plugins.*` paths. They implement `Source`, not
+`Trainer`; `SourceContractTests` is the applicable exported mixin. No CLI,
+trainer, evaluator, or recipe changes are needed. Track B corpus recipes
+and transfer remain Step 19. Existing LoopDriver ownership, capability subsets,
+learner plans, grouped losses, StepEvent v2, and checkpoint evaluation remain
+unchanged. Pass A tests are preserved byte-for-byte during implementation.
+
+One missing core capability is required by the Pass A shared-store/cache-bypass
+test: fresh generation may reproduce an already-stored stable example ID.
+LoopDriver must still call the source, then reuse the existing row only when its
+complete canonical plain-value content matches. Conflicting content and repeated
+IDs within one batch fail before any new row is written. Only new rows are
+inserted, preserving result order and logical compute. ExampleStore's strict
+duplicate-write semantics and all public core contracts remain unchanged.
+
+All three schemas are frozen, forbid extra fields and non-finite numbers, and
+validate without loading backend or user-factory modules. Imports are lazy;
+missing optional packages produce actionable ImportErrors, while installed but
+broken imports propagate unchanged. Per-call RNG scopes restore Python, NumPy,
+and already-loaded Torch CPU/initialized CUDA RNGs in finally, including failures.
+Backend processes retain their own execution semantics: seeded stub equality is
+not a claim of deterministic live vLLM or DataDreamer. Both declare
+`is_deterministic=False`; Distilabel defaults to false and allows an explicit
+`is_deterministic=True` for a reproducible local pipeline.
+
+`VLLMSourceConfig` requires `model` and a positive integer
+`model_num_parameters`. Local defaults are `prompt_template="{prompt}"`,
+`max_new_tokens=128`, and core `SamplingParams()` (temperature=1, top_p=1,
+top_k=0). Conditioning may supply `prompt`, `temperature`, `top_p`, `top_k`;
+other keys fail. The adapter sends one completion per prompt with the operation
+seed, counts actual completion token IDs (excluding prompts), and reports
+logical generation FLOPs as `2 * N * D`. Payloads contain exported completion
+text, not token IDs from a potentially different learner tokenizer. Sampling
+policy, model identity and declared parameter count remain in provenance.
+
+The Pass A local factory convention is retained: Distilabel's
+`pipeline_factory="module:callable"` receives `(spec, seed)` and returns a
+pipeline; its `run(use_cache=False)` result maps every leaf name to iterable
+rows or a split-to-dataset mapping, as returned by Distilabel's Distiset.
+DataDreamer's `workflow_factory="module:callable"` receives `(spec, seed)`
+inside a DataDreamer context and returns exported rows. Factories receive copies
+of requests, own SDK-specific generation/configuration, and must export nonblank
+`text` with measured nonnegative integer `generated_tokens` for every row.
+The aggregate must contain exactly `spec.n` examples. The adapters never infer
+token counts from text length. Optional `model_num_parameters=None` means unknown
+generation FLOPs; a supplied positive count enables `2 * N * D` and must describe
+all model work represented by those token counts. Arbitrary multi-model workflows
+without that accounting remain unknown. User factories must not hide extra work.
+
+DataDreamer requires a nonblank `output_dir`. Its SDK work directory is namespaced
+by resolved config hash, seed, and request conditioning. Backend cache files are
+SDK-owned workspace, not a published litl checkpoint or result. The adapter
+publishes examples and advances its generation counter only after the context
+has closed and every export validates; context cleanup also runs on exceptions.
+No adapter writes learner checkpoints. Their plain state v1 binds a config
+fingerprint to a nonnegative generation counter, rejects malformed or mismatched
+state atomically, and generates stable unique IDs from config/request/seed/count.
+A small private source helper shares validation, state, accounting and RNG
+functions without adding a slot or changing core contracts.
+Adapter requests and exported metadata must contain finite JSON values.
+
+Pass A inspected Distilabel 1.5.3 at
+`1b6c101c3012c9d1306227566ed9ad8dd463309b`,
+`src/distilabel/pipeline/local.py`: `run(self, parameters=None, load_groups=None,
+use_cache=True, storage_parameters=None, use_fs_to_pass_data=False, dataset=None,
+dataset_batch_size=50, logging_handlers=None)`. There is no SDK seed argument.
+DataDreamer 0.46.0 at `4d232497a17b4e5f7392c1b06e2f8a7ad289ecd4`,
+`src/datadreamer.py`, has `__init__(self, output_folder_path, verbose=None,
+log_level=None, log_date=False, hf_log=False)` and context-manager cleanup.
+Both signatures were verified against installed pinned SDKs in a separate
+temporary environment before completion. DataDreamer 0.46.0 requires older
+datasets/Transformers versions than this project's locked Torch environment;
+its empty optional extra does not install a compatible backend. Installation
+constraints and verification limits are documented in README and PROGRESS.
+
+## Step 14 implementation contract and pinned defaults
+
+Step 14 adds `litl.optimizers.episelect:EpiSelectOptimizer`, registered as
+`episelect`, and its unit/contract/offline integration tests. No core edits or
+new recipes are required: Track B corpus-scale recipes and 124M -> 350M transfer
+remain Step 19. The live UCB module is `litl.optimizers.bandit`, not
+`ucb_bandit.py`; historical `litl.plugins.*` paths remain superseded.
+
+### Upstream verification before implementation
+
+The clean EpiGen checkout is pinned to
+`473ee8cc8eca16db28e16a4a06f362bfda18dff6`; it contains no scaling/forecast/domain
+selection defaults. The companion [EpiSelect repository](https://github.com/eysu35/EpiSelect/tree/2ad74c021d5545cac40ae72c5c3a21b5c492d5b7)
+is pinned to `2ad74c021d5545cac40ae72c5c3a21b5c492d5b7`.
+Exact `configs/loader/commonpile_episelect.yaml` values are:
+
+```yaml
+ignore_steps: 1000
+start_step: 1000
+update_interval: 1000
+use_same_step_size: false
+use_prior: false
+use_credit_assignment: false
+do_global_avg: true
+ema: 0.9
+tau: 1.0
+fit_freq: 20
+window_length: 101
+polyorder: 3
+diag_gamma: false
+```
+
+`configs/main.yaml` composes `model: 124M`, `loader: commonpile_episelect`, then
+`_self_`; exact token-budget settings are `batch_size: 256`, `block_size: 1024`,
+`g_accum_iters: 1`, `max_steps: 60000`, `seed: 0` (262144 input tokens/update,
+15728640000 over the configured run). `configs/experiment/124M/EpiSelect.yaml`
+only selects these model/loader configs; `EpiSelect_diag.yaml` additionally sets
+`loader.diag_gamma: true`. No forecast-horizon or rollback-probe token-spacing
+parameter exists upstream. The fitter uses cumulative sequence counts; its fixed
+block size supplies conversion to tokens. Domain identities/counts come from the
+corpus, not a YAML probability vector. Initial probabilities follow corpus counts.
+
+`src/scaling_law.py` uses log-Huber delta=0.001, 729 starts combining
+alpha=0:0.1:0.8, log_beta=-2:1:6, log_eps=-2:0.5:2, a tilted Dirichlet gamma draw
+(tilt=10, JAX key=21), and LBFGS tol=1e-5/maxiter=200. Its soft penalties are
+`max(alpha-.8,0)-min(alpha,.001)+max(log_beta-6.5,0)-min(log_eps-.5,0)`;
+the last bound is on log entropy, despite the source's entropy-unit comment.
+`src/data_selectors/episelect.py` exponentiates epiplexity gradients/tau, blends
+with `ema*p_avg`, clips probabilities at 1e-8 then normalizes, and updates the
+running average with 1/(iteration+1) when `do_global_avg=true`.
+
+### Scoped rollback adapter
+
+The per-domain scope follows the explicit diagonal-gamma ablation, not the full
+cross-domain transfer matrix. It uses deterministic bounded least squares with
+NumPy (no SciPy/JAX/backend dependency), rather than reproducing the upstream
+persistent-history smoothing, log-Huber solver, or TPU execution. No upstream
+numerical parity or Track B transfer result is claimed.
+
+The frozen strict schema requires unique nonblank `domains`, positive integer
+`initial_tokens`, `tokens_per_step`, and `forecast_tokens`. These three token
+settings are caller-declared modeling coordinates, never inferred from row counts
+or reported as measured tokens/FLOPs. The pre-update training losses use
+n_i = initial_tokens + i*tokens_per_step. Forecasting evaluates the marginal
+score alpha*amplitude*n^(-alpha) at the last observed n plus forecast_tokens;
+this is the diagonal epiplexity derivative, not the loss derivative divided by n.
+Rollback observations always restart this coordinate; successive probes are
+refits, never concatenated into a fictional persistent training trajectory.
+
+Local adapter defaults: `batch_size=32`, `alpha_min=0.001`, `alpha_max=0.8` and
+`min_points=3`. Upstream weighting defaults retained: `tau=1.0`, `ema=0.9`,
+`do_global_avg=true`; probability clipping is fixed at upstream 1e-8.
+Entropy and amplitude are constrained nonnegative; degenerate/flat/increasing,
+missing, too-short, non-finite, or unrepresentable curves fail loudly. A bounded
+profile search fits amplitude/entropy analytically for each exponent and refines
+the best exponent. Residual RMSE and parameter/forecast telemetry are finite.
+
+`EpiplexitySignal` already forwards detached `train_loss_curve` diagnostics.
+EpiSelect consumes that list, validates it, and fits the selected domain. Each
+initial domain is probed once in config order. The local adapter starts with
+uniform probabilities and a uniform running average (it has no corpus counts).
+Thereafter a local seeded RNG
+selects a domain according to learned probabilities; `ask()` emits one-hot
+MixtureSource weights for the entire batch so its aggregate loss curve has
+unambiguous domain attribution. Thus reweighting is at batch granularity.
+`tell()` returns None; only the driver samples sources and owns learner work.
+No store/source/learner handle crosses into the optimizer. The UCB baseline uses
+the same source, signal, and rollback learner contracts.
+
+Public `fit_curve(losses)` returns detached float parameters `entropy`,
+`amplitude`, `exponent`, `rmse`, `observed_tokens`, `forecast_tokens`, and
+`marginal_gain`. `domain_weights()` returns a detached name/probability mapping.
+`ask()` is read-only and carries domain index, completed round, step and seed;
+`tell()` validates the exact reconstructed spec, aligned unique IDs and finite
+signal before mutation. State v1 binds a config fingerprint to counts, per-domain
+fits, probabilities and running-average probabilities; complete validation and
+copying precede mutation. Restored probabilities respect the clipped support and
+normalization; without global averaging the saved average equals the distribution.
+State omits disposable last-call metrics. All RNGs are isolated; logical FLOPs
+remain entirely learner/source supplied.
+
+### Deferred Scaling Boundaries
+
+- Stream MixtureSource Arrow batches for multi-GB corpora, with file-byte hashing
+  and bounded row indexes instead of eager Python row materialization.
+- Persist ExampleStore and cache metadata incrementally so each write does not
+  rewrite a corpus-sized index; preserve atomic recovery and single-writer rules.
+- Stage checkpoints on node-local scratch before transferring to NFS or remote
+  storage; define publication/recovery semantics before distributed staging.
+- Add FP32-master mixed precision with explicit optimizer/scaler snapshot contracts
+  and numerical fidelity gates before enabling lower precision training.
+- Add DDP only with coordinated RNG, reductions, checkpoint ownership, and
+  distributed parity tests; no distributed behavior is implied by this prototype.
+
 ## Step 13 implementation contract
 
 This task follows LADDER Step 13: `MixtureSource` and `UCBBanditOptimizer`.
 It supersedes PROGRESS's provisional renumbering of EpiSelect. Scaling-law
-forecasting remains Step 14 and requires its separate upstream-default review.
+forecasting remains Step 14; its upstream-default review is recorded above.
 
 `litl.sources.mixture:MixtureSource` registers as `mixture`. Its frozen config
 requires `domains`, a nonempty mapping of nonblank domain names to local Parquet
@@ -19,6 +213,10 @@ emission IDs incorporate corpus identity, call counter, request and seed.
 Sampling reports `flops=0.0` and `generated_tokens=0` (no tokenizer is invoked).
 Plain state v1 carries `corpus_fingerprint` and nonnegative `generation_count`;
 restoration rejects changed corpora and malformed state before mutation.
+Construction wraps corrupt Parquet and invalid corpus contents in a chained
+`RecipeValidationError` identifying the source, domain and local file path, so
+`litl search` reports one concise stderr line before creating run output.
+Missing files retain `FileNotFoundError`; imports and unexpected failures propagate.
 
 `litl.optimizers.bandit:UCBBanditOptimizer` registers as `ucb_bandit`, requiring
 only `CONDITIONABLE`. Frozen config requires nonempty, distinct JSON conditioning

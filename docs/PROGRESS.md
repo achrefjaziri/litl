@@ -1,5 +1,23 @@
 # litl — Progress
 
+- [x] Step 15 — **COMPLETE, verified and uncommitted**. All requested gates
+  exited 0; every pre-existing test remains byte-identical. DESIGN records the
+  required shared-store capability before its narrowly scoped LoopDriver edit.
+  Adapter implementation, SDK compatibility, and exact gate results appear below.
+
+- [x] Step 14 — **COMPLETE, verified and uncommitted**. Pinned defaults and the
+  scoped diagonal rollback adapter were recorded in DESIGN before implementation.
+  All requested gates exited 0. TDD, fixture corrections, and verification evidence
+  are recorded at the end of this file. Existing Step 13 work preserved.
+
+- [x] Step 13 review follow-up — normalize corrupt/empty/non-text corpus loading
+  failures to contextual `RecipeValidationError`, preserving missing-file errors,
+  resource cleanup and unexpected exceptions. Constructor and CLI regressions
+  preceded implementation: red gate **17 failed, 3 passed, 55 deselected in 3.24s**;
+  targeted source/integration gate **82 passed, 2 deselected in 4.04s**. Torch-free
+  `make check` exited 0: Ruff lint/format, strict mypy (50 source files), and
+  **1435 passed, 301 deselected in 54.70s**. No core or CLI changes were needed.
+
 - [x] Step 13 — **COMPLETE, verified and uncommitted**: the current request explicitly
   selects LADDER Step 13 (`MixtureSource` + `UCBBanditOptimizer`). This supersedes
   the provisional EpiSelect renumbering below. The implementation contract is in
@@ -102,11 +120,10 @@ the current acceptance scope.
 - [x] Step 13 — MixtureSource/UCBBanditOptimizer, all requested gates passed.
   The current request selects LADDER's numbering and supersedes the Step 12.5
   handoff's provisional EpiSelect renumbering.
-- [ ] Step 14 — EpiSelectOptimizer; requires separate upstream-default verification
-  and authorization before implementation.
-- [ ] Step 15a — VLLMSource adapter.
-- [ ] Step 15b — DistilabelSource adapter; verify installed signature first.
-- [ ] Step 15c — DataDreamerSource adapter; verify installed signature first.
+- [x] Step 14 — EpiSelectOptimizer, all requested gates passed; uncommitted.
+- [x] Step 15a — VLLMSource adapter; offline contracts/integration verified.
+- [x] Step 15b — DistilabelSource adapter; contracts and installed SDK verified.
+- [x] Step 15c — DataDreamerSource adapter; contracts and installed SDK verified.
 - [ ] Step 16 — Multi-seed benchmark matrix runner.
 - [ ] Step 17 — Transfer diagnostics and recipe export.
 - [ ] Step 18a — TRLTrainer, LMEvalEvaluator, and scale CLI.
@@ -342,3 +359,161 @@ the current acceptance scope.
   - Logs: `/tmp/litl-step13-red.log`, `/tmp/litl-step13-review-red.log`,
     `/tmp/litl-step13-targeted.log`, `/tmp/litl-step13-core.log`,
     `/tmp/litl-step13-torch.log`, and `/tmp/litl-step13-upstream.log`.
+
+- [x] Step 14 — Scaling-law epiplexity forecasting, verified and uncommitted.
+  - Registered `episelect` at `litl.optimizers.episelect:EpiSelectOptimizer`.
+    The strict frozen schema requires explicit rollback token coordinates and
+    horizon. Deterministic bounded NumPy fitting recovers nonnegative entropy,
+    amplitude and a bounded exponent, forecasts endpoint marginal epiplexity,
+    and applies softmax/EMA weighting with retained probability support.
+    Warmup visits each domain; isolated local RNG then selects whole-domain
+    batches through MixtureSource conditioning. Requests and v1 state reject
+    malformed or non-finite values atomically; fit/weight telemetry is detached.
+  - DESIGN records exact companion defaults and inheritance at EpiSelect commit
+    `2ad74c021d5545cac40ae72c5c3a21b5c492d5b7`, before implementation. This is the
+    per-domain diagonal rollback adapter with local least-squares fitting;
+    it does not claim parity with the full cross-domain JAX solver. Track B
+    corpus-scale recipes and 124M -> 350M transfer remain Step 19.
+  - Reconciled historical `litl.plugins.*` paths with the live optimizer package
+    and entry-point registration. The existing UCB module is `bandit.py`.
+    Reused EpiplexitySignal's detached curve diagnostics and current LearnerPlan,
+    RollbackOptimizerInit, EvalRequest, BatchLoss/token-weighted reductions and
+    StepEvent v2. No core, learner, signal, dependency, lockfile or recipe changes.
+    DESIGN also records five deferred scaling boundaries. Pre-existing Step 13
+    source/test changes are byte-for-byte preserved.
+  - Pass A `make check` passed Ruff, format and strict mypy and collected cleanly:
+    **144 failed, 1,441 passed, 305 deselected (47.68s)**. Failures were absent
+    Step 14 modules/entry points; all existing tests and added UCB baselines passed.
+    Review added six rejection regressions first (**6 failed, 0.21s**) for
+    non-plain request values and impossible probability/average state, then fixed
+    validation. Targeted core coverage passed **156 tests, 4 deselected (7.16s)**.
+  - Offline integration covers EpiSelect and UCB with both rollback optimizer
+    initializations, exact split-run resume, generation/probe cache hits,
+    known/unknown FLOPs, and compute-cap rejection. A fresh-process sys.meta_path
+    blocker covers all four backends during imports, schema validation,
+    discovery, temporary recipe loading, sampling, fitting and state restoration.
+    Tiny local GPT-2 cases verify CPU weights, optimizer/control state, gradients,
+    module modes, RNGs and exact resumed events.
+  - The first full Torch gate found a fixture boundary error: checkpoints omit
+    transient gradients, while the new fixture expected arbitrary seeded gradients
+    to survive restore. The fixture now separately verifies seeded-gradient
+    preservation through rollback and checkpoint/resume at a clean-gradient
+    boundary. All **71 Pass A integration assertions** remain AST-identical;
+    the original optimizer unit/contract file remains byte-identical. No equality
+    assertion, tolerance or timeout was weakened. The same run hit the existing
+    CPU smoke loop bound (**18.348s** against **15s**), producing **5 failed,
+    1,879 passed, 12 skipped (697.70s; 725.67s wall)**. All five affected cases
+    then passed (**96.31s; 100.74s wall**) with the original smoke test unchanged.
+  - A second full attempt encountered repeated NFS RPC stalls during existing
+    fixture/import subprocesses. It was interrupted after **2 failed, 221 passed,
+    2 errors (576.24s; 599.80s wall)**; the existing 10s/180s guards were unchanged.
+    A fresh frozen/offline Torch environment on local `/tmp` storage is used for
+    the complete rerun, with copied dependency files and the same repository/tests.
+  - Final corrected-tree Torch-free `make check` exited **0**: Ruff lint/format
+    (**63 files**), strict mypy (**54 source/test files**), and **1,591 passed,
+    305 deselected (52.84s; 54.00s wall)**. Used
+    `UV_PROJECT_ENVIRONMENT=/tmp/litl-commit2-core-venv`, `UV_NO_SYNC=1`, and
+    `MYPY_CACHE_DIR=/tmp/litl-step14-mypy-core`; Torch, Transformers, safetensors
+    and datasets were explicitly confirmed absent.
+  - Final `uv run --frozen --extra torch env UV_NO_SYNC=1 make check-torch`
+    exited **0**: Ruff lint/format (**63 files**), strict mypy (**54 files**),
+    and **1,884 passed, 12 skipped (402.18s; 443.76s wall)**. Used
+    `UV_PROJECT_ENVIRONMENT=/tmp/litl-step14-torch-venv`, `UV_OFFLINE=1`, and
+    `MYPY_CACHE_DIR=/tmp/litl-step14-mypy-torch-local`. The 12 upstream cases
+    require the separately enabled paired gate. All new tests, CPU fidelity cases,
+    CLI smoke and unchanged timing limits passed in this final complete run.
+  - `LITL_UPSTREAM_EPIGEN_DIR=/tmp/litl-step10-epigen-upstream uv run --frozen
+    --extra torch env UV_NO_SYNC=1 pytest -m upstream` exited **0** in the same
+    local/offline environment: **12 passed, 1,884 deselected, 1 third-party
+    deprecation warning (25.60s; 31.39s wall)**. The warning is wandb's use of
+    `opentelemetry._logs`. The EpiGen checkout remains clean at
+    `473ee8cc8eca16db28e16a4a06f362bfda18dff6`; this validates the existing
+    paired EpiGen contracts, not cross-domain EpiSelect solver parity.
+    Installed the original environment's 34 exact oracle extras offline with
+    `--no-deps`, replacing no frozen project packages. This preserves its existing
+    datasets 4.4.1 / fsspec 2026.9.0 metadata constraint mismatch; no project
+    dependency or lockfile changes were made.
+  - `git diff --check` passed. No commit created.
+  - Logs: `/tmp/litl-step14-red.log`, `/tmp/litl-step14-review-red.log`,
+    `/tmp/litl-step14-targeted-final.log`, `/tmp/litl-step14-core-final.log`,
+    `/tmp/litl-step14-torch-first.log`, `/tmp/litl-step14-torch-targeted.log`,
+    `/tmp/litl-step14-torch-second-interrupted.log`,
+    `/tmp/litl-step14-torch.log`, and `/tmp/litl-step14-upstream.log`.
+
+- [x] Step 15 — External source adapters (Pass A / Pass B evidence).
+  - Scope is 15a `VLLMSource`, 15b `DistilabelSource`, and 15c
+    `DataDreamerSource`, under the live `litl.sources` package and
+    `[project.entry-points."litl.sources"]`. Historical `litl.plugins.*` paths
+    are superseded. These implement Source and inherit `SourceContractTests`
+    in tests; no Trainer, CLI command, evaluator, or recipe is introduced.
+    Track B corpus recipes and 124M -> 350M transfer remain Step 19.
+  - Pass A added 131 offline cases in four files. Its red `make check` passed
+    lint/format/mypy and collected successfully: **130 failed, 1,591 passed,
+    306 deselected (66.41s)**, all new failures caused by absent Step 15 modules
+    or registration. Torch collection succeeded; the marked tiny-local-GPT-2
+    integration case failed on the absent adapter (**1 failed, 3 deselected,
+    4.44s**). Existing tests remained green.
+  - Pass B preserves all pre-existing test files byte-for-byte, including every
+    Pass A assertion. Added strict frozen schemas, lazy backend/factory imports,
+    isolated caller RNGs, atomic control state, detached text examples, complete
+    provenance, and measured completion-token accounting. vLLM declares its model
+    parameter count and reports `2*N*D`; pipeline FLOPs remain unknown unless an
+    appropriate parameter count is explicitly supplied. Distilabel disables its
+    SDK cache and consumes every leaf/split. DataDreamer scopes lazy exports and
+    cleanup inside config/seed/conditioning-specific SDK workspaces.
+  - One core edit was strictly required: `LoopDriver._generate` now accepts an
+    already-stored stable ID only when the complete canonical example content
+    matches. The source still executes and its measured logical work is retained;
+    duplicate IDs within a batch and conflicting payload/provenance fail before
+    inserting anything. Store APIs and duplicate-write rejection are unchanged.
+    Eleven additional regressions cover cache bypass, all conflict fields,
+    unchanged files on rejection, mixed ordering, and NumPy payload comparison.
+  - Targeted unchanged Pass A tests: **130 core passed, 1 deselected (3.07s)**;
+    **1 Torch passed, 3 deselected (5.05s)**, including direct HF checkpoint
+    evaluation and `litl eval` with exact step/FLOPs/wall-clock provenance.
+    New shared-store regressions: **11 passed (0.38s)**.
+  - Installed-runtime signature verification succeeded for Distilabel **1.5.3**
+    and DataDreamer **0.46.0** in `/tmp/litl-step15-sdk-audit`; signatures match
+    the pinned implementations documented in DESIGN. Actual SDK shape/context
+    smoke checks passed **4 scenarios (4.404s; 5.373s process wall)** with socket
+    connections blocked. These cover nested Distiset/DatasetDict leaves/splits,
+    real DataDreamer context cleanup on success/failure, lazy rows, isolated
+    namespaces, known/unknown FLOPs, and Python/NumPy/Torch RNG preservation.
+    They do not claim live vLLM GPU or model-generation verification.
+  - DataDreamer 0.46.0 fails against the locked datasets 4.4.1 (removed
+    `TypedExamplesIterable`). Verification used separate datasets 3.2.0,
+    Transformers 4.49.0 and optimum 1.24.0 installations. README documents this
+    compatibility constraint and that the empty backend extras do not install
+    SDKs. No dependency pins, lockfile, existing Torch environment packages,
+    recipes, CLI, or slot contracts were changed. Editable litl metadata alone
+    was refreshed offline in the core/Torch verification environments.
+  - SDK evidence: `/tmp/litl-step15-installed-sdk-signatures.log`,
+    `/tmp/litl-step15-sdk-adapter-smoke.log`, and reproduction script
+    `/tmp/litl-step15-sdk-adapter-smoke.py`.
+  - Torch-free `make check` exited **0**: Ruff lint/format (**72 files**), strict
+    mypy (**63 source/test files**), and **1,732 passed, 306 deselected
+    (55.68s; 65.56s wall)**. Used `UV_NO_SYNC=1`, `UV_OFFLINE=1`,
+    `UV_PROJECT_ENVIRONMENT=/tmp/litl-commit2-core-venv`, and
+    `MYPY_CACHE_DIR=/tmp/litl-step15-mypy-core`; Torch, Transformers,
+    safetensors and datasets were explicitly confirmed absent.
+  - Full `uv run --frozen --extra torch env UV_NO_SYNC=1 make check-torch`
+    exited **0**: Ruff lint/format (**72 files**), strict mypy (**63 files**),
+    and **2,026 passed, 12 skipped (310.13s; 356.17s wall)**. Used
+    `UV_PROJECT_ENVIRONMENT=/tmp/litl-step14-torch-venv`, `UV_OFFLINE=1`,
+    `UV_NO_SYNC=1`, and `MYPY_CACHE_DIR=/tmp/litl-step15-mypy-torch`.
+    All existing CPU smoke timing limits, CLI regressions, tiny-local-GPT-2
+    checkpoint/evaluation cases and fidelity tests passed. The 12 skipped cases
+    require the separately enabled paired upstream gate.
+  - Paired `LITL_UPSTREAM_EPIGEN_DIR=/tmp/litl-step10-epigen-upstream uv run
+    --frozen --extra torch env UV_NO_SYNC=1 pytest -m upstream` exited **0** in
+    the same local/offline Torch environment: **12 passed, 2,026 deselected,
+    1 third-party deprecation warning (9.82s; 12.01s wall)**. The warning is
+    wandb's use of `opentelemetry._logs`. The upstream checkout is clean at
+    `473ee8cc8eca16db28e16a4a06f362bfda18dff6`; this validates the existing
+    paired EpiGen contracts, not live third-party generation models.
+  - `git diff --check` exited **0**. SHA-256 comparison against the Pass B
+    starting snapshot confirms all existing tests and unrelated source files
+    remain unchanged. No commit created.
+  - Gate logs: `/tmp/litl-step15-core.log`, `/tmp/litl-step15-torch.log`,
+    `/tmp/litl-step15-upstream.log`, `/tmp/litl-step15-diff-check.log`, and
+    `/tmp/litl-step15-targeted-torch.log`.
